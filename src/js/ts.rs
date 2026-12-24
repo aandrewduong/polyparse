@@ -117,6 +117,10 @@ impl<'a> Js<'a> {
                 let body = if self.at("{") {
                     Some(self.module_block(declare)?)
                 } else {
+                    // Only `declare module "name";` can do without a body.
+                    if self.c.ast.kind(id) != K::Literal {
+                        return self.fail(format!("Expected `{{` but found {}", self.found()));
+                    }
                     self.semi()?;
                     None
                 };
@@ -386,17 +390,14 @@ impl<'a> Js<'a> {
     fn type_operator(&mut self) -> R<NodeId> {
         let s = self.start();
         if self.at_any(&["keyof", "unique", "readonly"]) {
-            let (n, t) = self.peek();
-            let starts = matches!(t.kind, Tk::Word | Tk::Special | Tk::Str | Tk::Num | Tk::Template)
-                && !(matches!(n, "extends" | "is" | "in" | "as" | "satisfies"))
-                || matches!(n, "(" | "{" | "[");
-            // `keyof[]` is an array of a type named `keyof`; `keyof [a]` is not.
-            if starts && !t.nl {
-                let op = Self::static_text(self.text());
-                self.bump();
-                let ty = self.nest(Self::type_operator)?;
-                return Ok(node!(self, TSTypeOperator, s, { operator: op, typeAnnotation: ty }));
+            let op = Self::static_text(self.text());
+            self.bump();
+            let ty = self.nest(Self::type_operator)?;
+            if op == "unique" && self.c.ast.kind(ty) != K::TSSymbolKeyword {
+                let span = self.c.ast.span(ty);
+                self.report(span, "`unique` can only come before `symbol`");
             }
+            return Ok(node!(self, TSTypeOperator, s, { operator: op, typeAnnotation: ty }));
         }
         if self.at("infer") && matches!(self.peek().1.kind, Tk::Word | Tk::Special) {
             self.bump();

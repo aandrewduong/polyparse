@@ -349,16 +349,165 @@ fn ruby_ambiguities() {
 }
 
 #[test]
-fn ruby_files() {
-    for (name, src) in [
-        ("app.rb", include_str!("ruby/app.rb")),
-        ("idioms.rb", include_str!("ruby/idioms.rb")),
-        ("spec.rb", include_str!("ruby/spec.rb")),
-        ("tricky.rb", include_str!("ruby/tricky.rb")),
+fn fixtures() {
+    for (language, name, src) in [
+        (Language::Ruby, "app.rb", include_str!("ruby/app.rb")),
+        (Language::Ruby, "idioms.rb", include_str!("ruby/idioms.rb")),
+        (Language::Ruby, "spec.rb", include_str!("ruby/spec.rb")),
+        (Language::Ruby, "tricky.rb", include_str!("ruby/tricky.rb")),
+        (Language::TypeScript, "tricky.ts", include_str!("typescript/tricky.ts")),
+        (Language::Java, "Tricky.java", include_str!("java/Tricky.java")),
     ] {
-        let found = errors(lang(Language::Ruby), src);
+        let found = errors(lang(language), src);
         assert!(found.is_empty(), "{name}: {}", found[0]);
     }
+}
+
+/// Mistakes that only the languages' own parsers used to catch.
+#[test]
+fn strictness() {
+    reject(
+        lang(Language::JavaScript),
+        &[
+            "[...a, b] = c",
+            "[...a,] = b",
+            "({...{a}} = b)",
+            "function f(...a, b) {}",
+            "([a]) = 1",
+            "[(a = 1)] = 1",
+            "({get a(b) {}})",
+            "({set a() {}})",
+            "class A { get constructor() {} }",
+            "class A { constructor = 1 }",
+            "class A { static prototype() {} }",
+            "if (1) class A {}",
+            "while (1) function f() {}",
+            "if (1) let a",
+            "for (let a = 1 of b);",
+            "for (const a;;);",
+            "for (let of b);",
+            "let {a};",
+            "let let = 1",
+            "switch (1) { default: default: }",
+            "/a/gg",
+            "/a/z",
+            "01n",
+            "1.5n",
+            "0_1",
+            "a\\u{2F}b",
+            "async () => { await 1 ** 2 }",
+            "class A { #x; f() { 1 + #x in a } }",
+            "{ import a from 'a' }",
+            "function f() { export let a }",
+        ],
+    );
+    accept(
+        lang(Language::JavaScript),
+        &[
+            "[a, ...b] = c; ({a, ...b.c} = d); [...[a, b]] = c",
+            "[(a), (b.c)] = d",
+            "if (1) var a; else ;",
+            "for (var a in b); for (let [a] of b);",
+            "/a/dgimsuy; 0x_ && 1".split("; 0x_").next().unwrap(),
+            "new import.meta.x()",
+            "for (let a, b; ;);",
+            "import a, { b } from 'c'",
+        ],
+    );
+    reject(
+        lang(Language::TypeScript),
+        &["let x: unique string", "import type A, from 'a'", "namespace A;", "@a() (b) class C {}", "declare namespace A { b: number }"],
+    );
+    let class = |s: &&str| format!("class X {{ {s} }}");
+    let method = |s: &&str| format!("class X {{ void m() {{ {s} }} }}");
+    let members = [
+        "private private int a;",
+        "void x;",
+        "int a[] = {1,,};",
+        "String s = \"\\q\";",
+        "void f(int... a, int b) {}",
+        "void f(int a,) {}",
+        "void f() throws A<B> {}",
+        "var a = 1;",
+        "record B(int a) { int b; }",
+        "interface B { { } }",
+        "enum B<T> { C }",
+        "class B permits C {}",
+        "enum _ {}",
+        "abstract { }",
+        "record B(final int a) {}",
+        "String s = \"\"\"a\"\"\";",
+    ];
+    let statements = [
+        "static int x = 1;",
+        "int x = 99999999999;",
+        "x = 1_;",
+        "A<> b;",
+        "try (a()) { }",
+        "var x = 1, y = 2;",
+        "switch (a) { case 1 -> 2; }",
+        "for (a; ;) {}",
+        "f = (var a, int b) -> a;",
+        "x = super;",
+        "_ = 1;",
+        "int _;",
+        "switch (a) { case default -> a(); }",
+    ];
+    let java: Vec<String> = members.iter().map(class).chain(statements.iter().map(method)).collect();
+    reject(lang(Language::Java), &java.iter().map(String::as_str).collect::<Vec<_>>());
+    accept(
+        lang(Language::Java),
+        &["class X { int x = -2147483648; long y = 0xFFFFFFFFFFFFFFFFL; void m() { int _ = f(); for (var _ : y) {} } }"],
+    );
+    reject(
+        lang(Language::Ruby),
+        &[
+            "x = foo 1 or 2",
+            "x && return 1",
+            "[return 1]",
+            "[foo -1]",
+            "1 + foo [1]",
+            "x ? foo :a",
+            "x[foo 1 do end]",
+            "x = !foo 1",
+            "f(not x)",
+            "*a, *b = 1",
+            "a, *b, = 1",
+            "class A < B end",
+            "def a..b; end",
+            "a&.&.b",
+            "f(&b, a)",
+            "f(a: 1, b)",
+            "def f(a, a); end",
+            "def f(*a, *b); end",
+            "alias $a b",
+            "def f; A = 1; end",
+            "def f; class A; end; end",
+            "$1 = 1",
+            "@1",
+            "begin; else; end",
+            "foo x = bar 1",
+            "foo&.bar, x = 1",
+            "return 1 in y",
+        ],
+    );
+    accept(
+        lang(Language::Ruby),
+        &[
+            "x = foo 1 do end",
+            "x = y = foo 1",
+            "return foo 1 do end",
+            "f(foo 1 do end)",
+            "!foo 1",
+            "foo - 1",
+            "x ? foo : a",
+            "(x = foo 1) or 2",
+            "x && return",
+            "class A < B; end",
+            "def f; class << self; A = 1; end; end",
+            "def f(a, _b, _b); end",
+        ],
+    );
 }
 
 #[test]

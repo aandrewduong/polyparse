@@ -45,6 +45,9 @@ fn rust_attributes() {
     let attr = r.program.root().descendants().find(|n| n.kind() == Kind::Attribute).unwrap();
     assert_eq!(attr.child("path").unwrap().text(), "cfg");
     assert_eq!(attr.str("tokens"), Some("feature = \"x\""));
+    let r = Source::from_str("fn f() { S { #[a] b } }", SourceType::new(Language::Rust)).parse();
+    let value = r.program.root().descendants().find(|n| n.kind() == Kind::FieldValue).unwrap().child("expr").unwrap();
+    assert_eq!(value.text(), "b");
 }
 
 #[test]

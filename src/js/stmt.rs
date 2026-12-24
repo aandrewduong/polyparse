@@ -16,6 +16,7 @@ impl<'a> Js<'a> {
     fn statements(&mut self, top: bool) -> Vec<NodeId> {
         let mut v = Vec::new();
         let mut directives = true;
+        let mut ambient_reported = false;
         while !self.is(Tk::Eof) && !self.c.gave_up {
             if self.at("}") {
                 if !top {
@@ -28,6 +29,7 @@ impl<'a> Js<'a> {
             }
             let (s, depth, cover) = (self.start(), self.c.depth, self.cover.len());
             directives &= self.is(Tk::Str);
+            self.top = top;
             match self.statement() {
                 Ok(n) => {
                     if self.cover.len() > cover {
@@ -36,6 +38,11 @@ impl<'a> Js<'a> {
                     }
                     if directives {
                         self.directive(n);
+                    }
+                    if self.ambient && self.ts && !top && !ambient_reported && !self.declares(n) {
+                        ambient_reported = true;
+                        let span = self.c.ast.span(n);
+                        self.report(span, "Only declarations are allowed in a `declare` block");
                     }
                     v.push(n)
                 }
@@ -50,6 +57,30 @@ impl<'a> Js<'a> {
             self.cover.truncate(cover);
         }
         v
+    }
+
+    /// Whether a statement may appear in an ambient context. A stray `;` is common, and harmless.
+    fn declares(&self, n: NodeId) -> bool {
+        !matches!(
+            self.c.ast.kind(n),
+            K::ExpressionStatement
+                | K::LabeledStatement
+                | K::BlockStatement
+                | K::IfStatement
+                | K::ForStatement
+                | K::ForInStatement
+                | K::ForOfStatement
+                | K::WhileStatement
+                | K::DoWhileStatement
+                | K::ReturnStatement
+                | K::BreakStatement
+                | K::ContinueStatement
+                | K::ThrowStatement
+                | K::TryStatement
+                | K::SwitchStatement
+                | K::WithStatement
+                | K::DebuggerStatement
+        )
     }
 
     fn directive(&mut self, n: NodeId) {
@@ -128,8 +159,45 @@ impl<'a> Js<'a> {
         self.nest(Self::statement_inner)
     }
 
+    /// The body of `if`, a loop, a label and so on, which cannot be a declaration.
+    fn body(&mut self, function: bool) -> R<NodeId> {
+        self.top = false;
+        if self.at("let") && self.is_ident() {
+            // On its own line, `let` is a variable's name here, unless `[` follows.
+            let (n, t) = self.peek();
+            if t.nl && n != "[" {
+                let s = self.start();
+                let e = self.expr()?;
+                self.semi()?;
+                return Ok(node!(self, ExpressionStatement, s, { expression: e }));
+            }
+        }
+        let n = self.statement()?;
+        let bad = match self.c.ast.kind(n) {
+            K::ClassDeclaration => true,
+            K::VariableDeclaration => !matches!(self.c.ast.raw(n, "kind"), Some(Raw::Static("var"))),
+            // Outside strict mode, browsers allow plain functions after `if` and labels.
+            K::FunctionDeclaration => {
+                !function
+                    || (self.module && !self.ts)
+                    || matches!(self.c.ast.raw(n, "async"), Some(Raw::Bool(true)))
+                    || matches!(self.c.ast.raw(n, "generator"), Some(Raw::Bool(true)))
+            }
+            _ => false,
+        };
+        if bad {
+            let span = self.c.ast.span(n);
+            self.report(span, "A declaration needs a block here");
+        }
+        Ok(n)
+    }
+
     fn statement_inner(&mut self) -> R<NodeId> {
         let s = self.start();
+        let top = std::mem::take(&mut self.top);
+        if !top && !self.ts && (self.at("export") || (self.at("import") && !matches!(self.peek().0, "(" | "."))) {
+            return self.fail("`import` and `export` are only allowed at the top level");
+        }
         if self.is(Tk::Punct) {
             if self.at("{") {
                 return self.block();
@@ -159,7 +227,9 @@ impl<'a> Js<'a> {
                     let is_let = self.at("let");
                     let (n, t) = self.peek();
                     if (is_let && matches!(n, "[" | "{"))
-                        || (matches!(t.kind, Tk::Word | Tk::Special) && !matches!(n, "in" | "instanceof" | "of") && (is_let || !t.nl))
+                        || (matches!(t.kind, Tk::Word | Tk::Special)
+                            && !matches!(n, "in" | "instanceof")
+                            && (is_let || (n != "of" && !t.nl)))
                     {
                         return self.var_statement(s, false);
                     }
@@ -188,20 +258,20 @@ impl<'a> Js<'a> {
                 "if" => {
                     self.bump();
                     let test = self.paren_expr()?;
-                    let cons = self.statement()?;
-                    let alt = if self.eat("else") { Some(self.statement()?) } else { None };
+                    let cons = self.body(true)?;
+                    let alt = if self.eat("else") { Some(self.body(true)?) } else { None };
                     return Ok(node!(self, IfStatement, s, { test: test, consequent: cons, alternate: alt }));
                 }
                 "for" => return self.for_statement(),
                 "while" => {
                     self.bump();
                     let test = self.paren_expr()?;
-                    let body = self.statement()?;
+                    let body = self.body(false)?;
                     return Ok(node!(self, WhileStatement, s, { test: test, body: body }));
                 }
                 "do" => {
                     self.bump();
-                    let body = self.statement()?;
+                    let body = self.body(false)?;
                     self.expect("while")?;
                     let test = self.paren_expr()?;
                     self.eat(";");
@@ -238,7 +308,7 @@ impl<'a> Js<'a> {
                 "with" => {
                     self.bump();
                     let object = self.paren_expr()?;
-                    let body = self.statement()?;
+                    let body = self.body(false)?;
                     return Ok(node!(self, WithStatement, s, { object: object, body: body }));
                 }
                 "debugger" => {
@@ -259,7 +329,7 @@ impl<'a> Js<'a> {
         if self.is_ident() && self.peek().0 == ":" {
             let label = self.ident()?;
             self.bump();
-            let body = self.statement()?;
+            let body = self.body(true)?;
             return Ok(node!(self, LabeledStatement, s, { label: label, body: body }));
         }
         let e = self.expr()?;
@@ -281,17 +351,33 @@ impl<'a> Js<'a> {
     pub(super) fn var_statement(&mut self, s: u32, declare: bool) -> R<NodeId> {
         let kind = Self::static_text(self.text());
         self.bump();
+        if kind != "var" {
+            self.not_let()?;
+        }
         let list = self.declarators()?;
-        if kind == "const" && !self.ambient && !declare {
-            for &d in &list {
-                if self.c.ast.raw_node(d, "init").is_none() {
-                    let sp = self.c.ast.span(d);
-                    self.report(sp, "`const` declarations must be initialised");
-                }
-            }
+        if !self.ambient && !declare {
+            self.initialised(kind, &list);
         }
         self.semi()?;
         Ok(node!(self, VariableDeclaration, s, { declarations: list, kind: kind, declare: Opt(declare) }))
+    }
+
+    fn not_let(&self) -> R<()> {
+        if self.at("let") {
+            return self.fail("`let` cannot name a `let` or `const` variable");
+        }
+        Ok(())
+    }
+
+    /// `const` and destructuring need a value.
+    fn initialised(&mut self, kind: &str, list: &[NodeId]) {
+        for &d in list {
+            let pattern = self.c.ast.raw_node(d, "id").is_some_and(|i| self.c.ast.kind(i) != K::Identifier);
+            if (kind == "const" || pattern) && self.c.ast.raw_node(d, "init").is_none() {
+                let sp = self.c.ast.span(d);
+                self.report(sp, if pattern { "Destructuring needs a value" } else { "`const` declarations must be initialised" });
+            }
+        }
     }
 
     fn declarators(&mut self) -> R<Vec<NodeId>> {
@@ -331,7 +417,12 @@ impl<'a> Js<'a> {
             let r = if is_decl {
                 let kind = Self::static_text(self.text());
                 self.bump();
+                if kind != "var" {
+                    self.not_let()?;
+                }
                 self.declarators().map(|l| node!(self, VariableDeclaration, is, { declarations: l, kind: kind }))
+            } else if self.at("let") && next.0 == "of" {
+                self.fail("A `for`-`of` loop cannot start with `let`")
             } else if self.at("async") && next.0 == "of" && !is_await {
                 self.arrow().and_then(|a| match a {
                     Some(a) => Ok(a),
@@ -349,13 +440,23 @@ impl<'a> Js<'a> {
                 if !is_decl {
                     self.cover.truncate(cover);
                     self.to_pattern(left)?;
-                } else if self.c.ast.raw_list(left, "declarations").len() != 1 {
-                    return self.fail("Only one variable can be declared in this loop");
+                } else {
+                    let list = self.c.ast.raw_list(left, "declarations");
+                    if list.len() != 1 {
+                        return self.fail("Only one variable can be declared in this loop");
+                    }
+                    // `for (var a = 1 in b)` is allowed outside strict mode, for old websites.
+                    let plain = self.c.ast.raw_node(list[0], "id").is_some_and(|i| self.c.ast.kind(i) == K::Identifier);
+                    let old = !of && !self.module && plain && matches!(self.c.ast.raw(left, "kind"), Some(Raw::Static("var")));
+                    if !old && self.c.ast.raw_node(list[0], "init").is_some() {
+                        let span = self.c.ast.span(list[0]);
+                        self.report(span, "The variable of this loop cannot have an initial value");
+                    }
                 }
                 self.bump();
                 let right = if of { self.assign()? } else { self.expr()? };
                 self.expect(")")?;
-                let body = self.statement()?;
+                let body = self.body(false)?;
                 return Ok(if of {
                     node!(self, ForOfStatement, s, { await: is_await, left: left, right: right, body: body })
                 } else {
@@ -363,12 +464,17 @@ impl<'a> Js<'a> {
                 });
             }
         }
+        if let (true, Some(d)) = (is_decl, init) {
+            let list = self.c.ast.raw_list(d, "declarations");
+            let constant = matches!(self.c.ast.raw(d, "kind"), Some(Raw::Static("const")));
+            self.initialised(if constant { "const" } else { "" }, &list);
+        }
         self.expect(";")?;
         let test = if self.at(";") { None } else { Some(self.expr()?) };
         self.expect(";")?;
         let update = if self.at(")") { None } else { Some(self.expr()?) };
         self.expect(")")?;
-        let body = self.statement()?;
+        let body = self.body(false)?;
         Ok(node!(self, ForStatement, s, { init: init, test: test, update: update, body: body }))
     }
 
@@ -402,9 +508,15 @@ impl<'a> Js<'a> {
         let disc = self.paren_expr()?;
         self.expect("{")?;
         let mut cases = Vec::new();
+        let mut default = false;
         while !self.at("}") {
             let cs = self.start();
-            let test = if self.eat("default") {
+            let test = if self.at("default") {
+                if std::mem::replace(&mut default, true) {
+                    let span = Span::new(cs, self.c.tok.end);
+                    self.report(span, "A `switch` can only have one `default`");
+                }
+                self.bump();
                 None
             } else {
                 self.expect("case")?;
@@ -437,7 +549,11 @@ impl<'a> Js<'a> {
                     v.push(None);
                     continue;
                 }
-                v.push(Some(if self.at("...") { self.rest_pattern()? } else { self.pattern_default()? }));
+                if self.at("...") {
+                    v.push(Some(self.rest_pattern()?));
+                    break;
+                }
+                v.push(Some(self.pattern_default()?));
                 if !self.eat(",") {
                     break;
                 }
@@ -449,7 +565,11 @@ impl<'a> Js<'a> {
             let mut v = Vec::new();
             while !self.at("}") {
                 if self.at("...") {
+                    if matches!(self.peek().0, "{" | "[") {
+                        return self.fail("The rest of an object can only go into a plain variable");
+                    }
                     v.push(self.rest_pattern()?);
+                    break;
                 } else {
                     let ps = self.start();
                     let simple = self.is_ident();
@@ -511,7 +631,12 @@ impl<'a> Js<'a> {
         self.expect("(")?;
         let mut v = Vec::new();
         while !self.at(")") {
-            v.push(self.param()?);
+            let p = self.param()?;
+            v.push(p);
+            // `.d.ts` files may have a trailing comma here.
+            if self.c.ast.kind(p) == K::RestElement && !self.ambient {
+                break;
+            }
             if !self.eat(",") {
                 break;
             }
@@ -628,6 +753,21 @@ impl<'a> Js<'a> {
         })
     }
 
+    /// Getters take nothing and setters one value.
+    pub(super) fn accessor_params(&mut self, kind: &str, function: NodeId) -> R<()> {
+        let list = self.c.ast.raw_list(function, "params");
+        let ok = match kind {
+            "get" => list.is_empty(),
+            "set" => list.len() == 1 && self.c.ast.kind(list[0]) != K::RestElement,
+            _ => true,
+        };
+        if !ok {
+            let span = self.c.ast.span(function);
+            self.report(span, if kind == "get" { "A getter has no parameters" } else { "A setter has exactly one parameter" });
+        }
+        Ok(())
+    }
+
     // ---- classes -----------------------------------------------------------
 
     pub(super) fn decorators(&mut self) -> R<Vec<NodeId>> {
@@ -638,9 +778,34 @@ impl<'a> Js<'a> {
             let saved = std::mem::replace(&mut self.no_type_args, true);
             let e = self.lhs();
             self.no_type_args = saved;
-            v.push(node!(self, Decorator, s, { expression: e? }));
+            let e = e?;
+            if self.c.ast.span(e).start == s + 1 && !self.is_decorator(e) {
+                return Err(Box::new(Diagnostic {
+                    message: "This decorator needs parentheses around its expression".into(),
+                    span: self.c.ast.span(e),
+                }));
+            }
+            v.push(node!(self, Decorator, s, { expression: e }));
         }
         Ok(v)
+    }
+
+    /// `a.b.c` or `a.b.c(...)`.
+    fn is_decorator(&self, e: NodeId) -> bool {
+        let child = |n: NodeId, f: &str| self.c.ast.raw_node(n, f);
+        let mut n = match self.c.ast.kind(e) {
+            K::CallExpression => child(e, "callee"),
+            _ => Some(e),
+        };
+        while let Some(x) = n {
+            n = match self.c.ast.kind(x) {
+                K::Identifier => return true,
+                K::MemberExpression if matches!(self.c.ast.raw(x, "computed"), Some(Raw::Bool(false))) => child(x, "object"),
+                K::TSNonNullExpression | K::TSInstantiationExpression => child(x, "expression"),
+                _ => return false,
+            };
+        }
+        false
     }
 
     /// Only `export default` may leave out a class declaration's name.
@@ -766,11 +931,14 @@ impl<'a> Js<'a> {
             kind = if self.at("get") { "get" } else { "set" };
             self.bump();
         }
-        let ctor = !is_static
-            && !is_async
-            && !is_gen
-            && kind == "method"
-            && matches!(self.text(), "constructor" | "\"constructor\"" | "'constructor'");
+        let ctor = !is_static && matches!(self.text(), "constructor" | "\"constructor\"" | "'constructor'");
+        let reserved = self.at("#constructor") || (self.is(Tk::Special) && self.text() == "#constructor");
+        if reserved || (is_static && matches!(self.text(), "prototype" | "\"prototype\"" | "'prototype'")) {
+            return self.fail(format!("A class member cannot be named {}", self.found()));
+        }
+        if ctor && (is_async || is_gen || kind != "method") {
+            return self.fail("A constructor cannot be a getter, setter, generator or `async`");
+        }
         let (key, computed) = self.prop_key()?;
         let optional = self.ts && self.eat("?");
         if self.at("(") || (self.ts && self.at("<")) {
@@ -778,6 +946,7 @@ impl<'a> Js<'a> {
                 kind = "constructor";
             }
             let value = self.method_value(is_async, is_gen, true)?;
+            self.accessor_params(kind, value)?;
             return Ok(if is_abstract {
                 node!(self, TSAbstractMethodDefinition, s, {
                     decorators: Opt(decorators), static: is_static, computed: computed, key: key, kind: kind, value: value,
@@ -790,6 +959,9 @@ impl<'a> Js<'a> {
         }
         if is_async || is_gen || kind != "method" {
             return self.unexpected();
+        }
+        if ctor {
+            return Err(Box::new(Diagnostic { message: "A field cannot be named `constructor`".into(), span: self.c.ast.span(key) }));
         }
         let definite = self.ts && !self.c.tok.nl && self.eat("!");
         let ty = if self.ts && self.at(":") { Some(self.type_annotation()?) } else { None };
@@ -912,6 +1084,9 @@ impl<'a> Js<'a> {
             specs.push(node!(self, ImportDefaultSpecifier, is, { local: local }));
             if !self.at("from") {
                 self.expect(",")?;
+                if !self.at_any(&["{", "*"]) {
+                    return self.fail(format!("Expected `{{` or `*` but found {}", self.found()));
+                }
             }
         }
         let ns = self.start();
@@ -957,6 +1132,9 @@ impl<'a> Js<'a> {
             self.expect(")")?;
             node!(self, TSExternalModuleReference, rs, { expression: e })
         } else {
+            if !self.is_ident() {
+                return self.fail(format!("Expected a name but found {}", self.found()));
+            }
             self.entity_name()?
         };
         self.semi()?;

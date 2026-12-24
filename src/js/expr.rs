@@ -126,6 +126,9 @@ impl<'a> Js<'a> {
             let op = Self::static_text(self.text());
             if op == "=" {
                 self.cover.truncate(cover);
+                if self.c.ast.span(left).start != s && !self.ts {
+                    self.simple_target(left)?;
+                }
                 self.to_pattern(left)?;
             } else {
                 self.simple_target(left)?;
@@ -156,11 +159,22 @@ impl<'a> Js<'a> {
 
     /// Reinterprets an expression as an assignment pattern, in place.
     pub(super) fn to_pattern(&mut self, id: NodeId) -> R<()> {
-        match self.c.ast.kind(id) {
+        let kind = self.c.ast.kind(id);
+        if matches!(kind, K::ObjectExpression | K::ArrayExpression | K::AssignmentExpression)
+            && self.paren.contains(&self.c.ast.span(id).start)
+        {
+            return self.bad_target(id);
+        }
+        match kind {
             K::ObjectExpression => {
                 self.c.ast.set_kind(id, K::ObjectPattern);
-                for p in self.c.ast.raw_list(id, "properties") {
+                let list = self.c.ast.raw_list(id, "properties");
+                self.rest_is_last(id, &list)?;
+                for p in list {
                     if self.c.ast.kind(p) == K::SpreadElement {
+                        // Unlike in arrays, this can only be a simple target.
+                        let a = self.c.ast.raw_node(p, "argument").unwrap();
+                        self.simple_target(a)?;
                         self.to_pattern(p)?;
                     } else if matches!(self.c.ast.raw(p, "kind"), Some(Raw::Static("init")))
                         && matches!(self.c.ast.raw(p, "method"), Some(Raw::Bool(false)))
@@ -175,7 +189,9 @@ impl<'a> Js<'a> {
             }
             K::ArrayExpression => {
                 self.c.ast.set_kind(id, K::ArrayPattern);
-                for p in self.c.ast.raw_list(id, "elements") {
+                let list = self.c.ast.raw_list(id, "elements");
+                self.rest_is_last(id, &list)?;
+                for p in list {
                     self.to_pattern(p)?;
                 }
                 Ok(())
@@ -193,6 +209,37 @@ impl<'a> Js<'a> {
             K::ObjectPattern | K::ArrayPattern | K::AssignmentPattern => Ok(()),
             _ => self.simple_target(id),
         }
+    }
+
+    /// `...rest` must end a pattern, without even a comma after it.
+    fn rest_is_last(&self, pattern: NodeId, list: &[NodeId]) -> R<()> {
+        for (i, n) in list.iter().enumerate() {
+            if self.c.ast.kind(*n) != K::SpreadElement {
+                continue;
+            }
+            let (from, to) = (self.c.ast.span(*n).end, self.c.ast.span(pattern).end);
+            let comma = i + 1 == list.len() && {
+                let after = from..to;
+                let mut rest = self.c.slice(after.start, after.end);
+                // Comments may come first.
+                loop {
+                    rest = rest.trim_start();
+                    let skip = if rest.starts_with("//") {
+                        rest.find('\n')
+                    } else if rest.starts_with("/*") {
+                        rest.find("*/").map(|i| i + 2)
+                    } else {
+                        break rest.starts_with(',');
+                    };
+                    rest = &rest[skip.unwrap_or(rest.len())..];
+                }
+            };
+            if comma || i + 1 < list.len() {
+                let message = "Nothing can follow the rest element of a pattern".into();
+                return Err(Box::new(Diagnostic { message, span: self.c.ast.span(*n) }));
+            }
+        }
+        Ok(())
     }
 
     // ---- arrow functions -------------------------------------------------
@@ -322,7 +369,8 @@ impl<'a> Js<'a> {
         let s = self.start();
         let mut left = if self.is(Tk::Special) && self.text().starts_with('#') {
             let id = self.private_name();
-            if !self.at("in") {
+            // Only `#x in y` itself: not `1 + #x in y`.
+            if !self.at("in") || min >= precedence("in").unwrap() {
                 return self.unexpected();
             }
             id
@@ -360,7 +408,7 @@ impl<'a> Js<'a> {
                 continue;
             }
             let op = Self::static_text(t);
-            if op == "**" && self.c.ast.kind(left) == K::UnaryExpression && self.c.ast.span(left).start == s {
+            if op == "**" && matches!(self.c.ast.kind(left), K::UnaryExpression | K::AwaitExpression) && self.c.ast.span(left).start == s {
                 return self.fail("Parenthesise the unary expression to the left of `**`");
             }
             self.bump();
@@ -612,7 +660,7 @@ impl<'a> Js<'a> {
             return Ok(node!(self, MetaProperty, s, { meta: meta, property: property }));
         }
         let cs = self.start();
-        if self.at("import") {
+        if self.at("import") && self.peek().0 != "." {
             return self.fail("Cannot use `new` with a dynamic import");
         }
         let base = if self.at("new") { self.nest(Self::new_expr)? } else { self.primary()? };
@@ -646,12 +694,21 @@ impl<'a> Js<'a> {
                     self.bump();
                     let e = self.bracketed(Self::expr)?;
                     self.expect(")")?;
+                    if matches!(self.c.ast.kind(e), K::ObjectExpression | K::ArrayExpression | K::AssignmentExpression) {
+                        self.paren.insert(self.c.ast.span(e).start);
+                    }
                     Ok(e)
                 }
                 "[" => self.array(),
                 "{" => self.object(),
                 "/" | "/=" => {
                     let end = self.relex_regex()?;
+                    let flags = self.c.slice(end + 1, self.c.tok.end);
+                    if flags.char_indices().any(|(i, c)| !"dgimsuvy".contains(c) || flags[..i].contains(c))
+                        || (flags.contains('u') && flags.contains('v'))
+                    {
+                        self.report(Span::new(end + 1, self.c.tok.end), "Invalid regular expression flags");
+                    }
                     let t = self.bump();
                     let regex = node!(self, Record, s, { pattern: Span::new(s + 1, end), flags: Span::new(end + 1, t.end) });
                     Ok(node!(self, Literal, s, { value: None::<bool>, raw: Span::new(s, t.end), regex: regex }))
@@ -847,6 +904,7 @@ impl<'a> Js<'a> {
         let (key, computed) = self.prop_key()?;
         if self.at("(") || (self.ts && self.at("<")) {
             let value = self.method_fn(is_async, is_gen)?;
+            self.accessor_params(kind, value)?;
             return Ok(node!(self, Property, s, {
                 method: kind == "init", shorthand: false, computed: computed, key: key, kind: kind, value: value }));
         }

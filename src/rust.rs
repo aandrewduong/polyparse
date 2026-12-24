@@ -2203,9 +2203,10 @@ impl<'a> Rs<'a> {
             let value = if self.eat(":") {
                 self.expr()?
             } else {
-                let seg = node!(self, PathSegment, fs, { name: member });
-                let p = node!(self, Path, fs, { segments: vec![seg] });
-                node!(self, ExprPath, fs, { path: p })
+                // Attributes belong to the field, not to its value.
+                let seg = node!(self, PathSegment, t.start, { name: member });
+                let p = node!(self, Path, t.start, { segments: vec![seg] });
+                node!(self, ExprPath, t.start, { path: p })
             };
             fields.push(node!(self, FieldValue, fs, { attrs: Opt(attrs), member: member, shorthand: shorthand, expr: value }));
             if !self.eat(",") {

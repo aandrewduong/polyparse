@@ -138,6 +138,10 @@ impl<'a> Core<'a> {
     pub fn slice(&self, a: u32, b: u32) -> &'a str {
         &self.src[a as usize..b as usize]
     }
+    pub fn slice_of(&self, n: crate::ast::NodeId) -> &'a str {
+        let s = self.ast.span(n);
+        self.slice(s.start, s.end)
+    }
     pub fn mark(&self) -> Mark {
         Mark {
             pos: self.pos,

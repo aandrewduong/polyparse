@@ -1,5 +1,5 @@
 // Prints the position of selected nodes in javac's tree, for compare_javac.js.
-// Reads file paths from standard input. Lines: "F path errors" then "kind start end".
+// Reads file paths from standard input. Lines: "F path errors message" then "kind start end".
 import com.sun.source.tree.*;
 import com.sun.source.util.*;
 import java.io.*;
@@ -40,7 +40,8 @@ public class JavacDump {
         StandardJavaFileManager fm = compiler.getStandardFileManager(null, null, StandardCharsets.UTF_8);
         for (File f : files) {
             int[] errors = {0};
-            DiagnosticListener<JavaFileObject> dl = d -> { if (d.getKind() == Diagnostic.Kind.ERROR) errors[0]++; };
+            String[] first = {""};
+            DiagnosticListener<JavaFileObject> dl = d -> { if (d.getKind() == Diagnostic.Kind.ERROR && errors[0]++ == 0) first[0] = d.getLineNumber() + ": " + d.getMessage(Locale.ROOT).replaceAll("\\s+", " "); };
             JavacTask task = (JavacTask) compiler.getTask(new PrintWriter(Writer.nullWriter()), fm, dl, List.of("-proc:none"), null, fm.getJavaFileObjects(f));
             CompilationUnitTree unit = task.parse().iterator().next();
             SourcePositions pos = Trees.instance(task).getSourcePositions();
@@ -62,7 +63,7 @@ public class JavacDump {
                     return super.scan(t, v);
                 }
             }.scan(unit, null);
-            out.println("F\t" + f.getPath() + "\t" + errors[0]);
+            out.println("F\t" + f.getPath() + "\t" + errors[0] + "\t" + first[0]);
             out.print(sb);
         }
         out.flush();

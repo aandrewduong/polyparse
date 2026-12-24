@@ -23,14 +23,32 @@ struct Rb<'a> {
     in_ternary: bool,
     /// `a = 1, 2` may build an array here.
     multi_ok: bool,
-    /// The next operand may be a call without parentheses: `x = foo 1` but not `x + foo 1`.
-    command_ok: bool,
+    /// What the next operand may be.
+    command_ok: Command,
+    /// In a method body, where constants, classes and `BEGIN` are not allowed.
+    in_def: bool,
     /// Where the last call without parentheses ended.
     command_end: u32,
+    /// Where the last one that took a `do` block ended. It cannot be an operand.
+    do_end: u32,
     /// A string parsed while looking for a key: its start, node and what follows it.
     ready: Option<(u32, NodeId, Place)>,
     /// Failed speculation by position, so nested code is not retried exponentially.
     failed: HashSet<(u32, Guess)>,
+}
+
+/// Where a call may leave out its parentheses: `foo 1` is a statement but no operand.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Command {
+    No,
+    /// In an index: `f[foo 1]`, but not `f[foo 1 do end]`.
+    Paren,
+    /// The first argument of a call.
+    Argument,
+    /// What an assignment stores, as in `x = foo 1`.
+    Value,
+    /// A statement, which may also start with `!`.
+    Statement,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -52,8 +70,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
         no_pipe: false,
         in_ternary: false,
         multi_ok: false,
-        command_ok: false,
+        command_ok: Command::No,
+        in_def: false,
         command_end: u32::MAX,
+        do_end: u32::MAX,
         ready: None,
         failed: HashSet::new(),
     };
@@ -271,7 +291,7 @@ impl<'a> Rb<'a> {
                     while self.c.byte(0).is_ascii_digit() {
                         self.c.pos += 1;
                     }
-                } else {
+                } else if !self.c.byte(0).is_ascii_digit() {
                     self.c.eat_word();
                 }
                 if self.c.pos == n {
@@ -404,7 +424,7 @@ impl<'a> Rb<'a> {
     /// Runs `f` inside brackets or a body, where outer restrictions are lifted.
     fn fresh<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
         let saved = (self.no_do, self.no_pipe, self.in_ternary, self.multi_ok, self.command_ok);
-        (self.no_do, self.no_pipe, self.in_ternary, self.multi_ok, self.command_ok) = (false, false, false, false, false);
+        (self.no_do, self.no_pipe, self.in_ternary, self.multi_ok, self.command_ok) = (false, false, false, false, Command::No);
         let r = f(self);
         (self.no_do, self.no_pipe, self.in_ternary, self.multi_ok, self.command_ok) = saved;
         r
@@ -591,6 +611,9 @@ impl<'a> Rb<'a> {
         let mut left = self.not_expr()?;
         // Ruby 4 lets these lead a continuation line.
         while self.at_any(&["and", "or"]) {
+            if matches!(self.c.ast.kind(left), K::Assignment | K::OperatorAssignment) && self.command_end == self.c.prev_end {
+                return self.fail(format!("The assignment needs parentheses before {}", self.found()));
+            }
             let and = self.at("and");
             self.bump();
             let right = self.not_expr()?;
@@ -640,9 +663,9 @@ impl<'a> Rb<'a> {
     fn is_target(&self, id: NodeId) -> bool {
         let ast = &self.c.ast;
         match ast.kind(id) {
-            K::LocalVariable | K::InstanceVariable | K::ClassVariable | K::GlobalVariable | K::Constant | K::ConstantPath | K::Index => {
-                true
-            }
+            // `$1` and friends are read-only.
+            K::GlobalVariable => !self.c.slice_of(id)[1..].starts_with(|c: char| ('1'..='9').contains(&c)),
+            K::LocalVariable | K::InstanceVariable | K::ClassVariable | K::Constant | K::ConstantPath | K::Index => true,
             // Only `foo` and `a.foo`, without arguments or a block.
             K::MethodCall => {
                 ast.raw(id, "arguments").is_none()
@@ -655,6 +678,9 @@ impl<'a> Rb<'a> {
 
     /// Turns a parsed expression into an assignment target, declaring new locals.
     fn to_target(&mut self, id: NodeId) -> R<NodeId> {
+        if self.in_def && matches!(self.c.ast.kind(id), K::Constant | K::ConstantPath) {
+            return Err(Box::new(Diagnostic { message: "Constants cannot be set in a method".into(), span: self.c.ast.span(id) }));
+        }
         if !self.is_target(id) {
             return Err(Box::new(Diagnostic { message: "Cannot assign to this expression".into(), span: self.c.ast.span(id) }));
         }
@@ -697,7 +723,7 @@ impl<'a> Rb<'a> {
         let e = self.fresh(|p| {
             let s = p.start();
             let e = p.primary()?;
-            p.postfix(s, e, false)
+            p.postfix(s, e, Command::No)
         })?;
         self.to_target(e)
     }
@@ -705,6 +731,10 @@ impl<'a> Rb<'a> {
     fn targets_after(&mut self, first: NodeId, close: &str) -> R<Vec<NodeId>> {
         let mut v = vec![first];
         while self.eat(",") {
+            let splat = v.iter().any(|t| self.c.ast.kind(*t) == K::Splat);
+            if splat && (self.at(close) || self.at("*")) {
+                return self.fail("Only one target can take the rest of the values");
+            }
             if self.at(close) {
                 break;
             }
@@ -730,17 +760,22 @@ impl<'a> Rb<'a> {
                 targets = self.c.ast.raw_list(only, "targets");
             }
         }
+        for t in &targets {
+            if matches!(self.c.ast.raw(*t, "safe"), Some(Raw::Bool(true))) {
+                return Err(Box::new(Diagnostic { message: "`&.` cannot be used here".into(), span: self.c.ast.span(*t) }));
+            }
+        }
         self.bump();
-        let value = self.assigned_value(true, true, true)?;
+        let value = self.assigned_value(true, Command::Value, true)?;
         Ok(node!(self, MultiAssignment, s, { targets: targets, value: value }))
     }
 
     /// The right-hand side of `=`. `multi` allows `a = 1, *b`.
-    fn assigned_value(&mut self, multi: bool, command: bool, targets: bool) -> R<NodeId> {
+    fn assigned_value(&mut self, multi: bool, command: Command, targets: bool) -> R<NodeId> {
         let s = self.start();
         self.command_ok = command;
         let mut v = if multi && self.at("*") { self.splat()? } else { self.arg()? };
-        let list = multi && (self.op(",") || self.c.ast.kind(v) == K::Splat);
+        let list = multi && self.do_end != self.c.prev_end && (self.op(",") || self.c.ast.kind(v) == K::Splat);
         if list {
             let mut items = vec![v];
             while self.op(",") {
@@ -770,9 +805,9 @@ impl<'a> Rb<'a> {
 
     /// An `arg` that may also be a call without parentheses.
     fn command_arg(&mut self) -> R<NodeId> {
-        self.command_ok = true;
+        self.command_ok = Command::Statement;
         let r = self.arg();
-        self.command_ok = false;
+        self.command_ok = Command::No;
         r
     }
 
@@ -781,7 +816,7 @@ impl<'a> Rb<'a> {
         self.nest(|p| {
             let s = p.start();
             let test = p.binary(0)?;
-            if !p.op("?") {
+            if !p.op("?") || p.do_end == p.c.prev_end {
                 return Ok(test);
             }
             p.bump();
@@ -806,11 +841,12 @@ impl<'a> Rb<'a> {
         if self.at("defined?") && self.after() != b'(' {
             // `defined? a && b` covers the whole expression; `defined?(a) && b` does not.
             self.bump();
+            self.command_ok = Command::No;
             let e = self.arg()?;
             return Ok(node!(self, Defined, s, { expression: e }));
         }
         let mut left = self.unary()?;
-        while self.is(Tk::Punct) && (!self.c.tok.nl || self.at_any(&["&&", "||"])) {
+        while self.is(Tk::Punct) && self.do_end != self.c.prev_end && (!self.c.tok.nl || self.at_any(&["&&", "||"])) {
             let t = self.text();
             let Some(prec) = binary_precedence(t) else { break };
             if prec <= min || (t == "|" && self.no_pipe) {
@@ -884,7 +920,7 @@ impl<'a> Rb<'a> {
     fn unary_inner(&mut self) -> R<NodeId> {
         let s = self.start();
         let multi = std::mem::take(&mut self.multi_ok);
-        let command = std::mem::take(&mut self.command_ok);
+        let command = std::mem::replace(&mut self.command_ok, Command::No);
         if self.at_any(&["!", "~", "+", "-", "!~"]) {
             self.split(1);
             let t = self.bump();
@@ -900,7 +936,7 @@ impl<'a> Rb<'a> {
                     }
                     self.c.ast.set(n, "raw", Raw::Text(Span::new(s, self.c.prev_end)));
                     self.c.ast.set_span(n, Span::new(s, self.c.prev_end));
-                    return self.postfix(s, n, true);
+                    return self.postfix(s, n, command);
                 }
                 self.bump();
                 let r = self.nest(|p| p.binary(13))?;
@@ -911,19 +947,25 @@ impl<'a> Rb<'a> {
             let e = if self.c.slice(t.start, t.end) == "-" {
                 self.binary(13)?
             } else {
-                self.command_ok = command;
+                // `!foo 1` is a statement, never a value.
+                self.command_ok = if sign == "!" && command == Command::Statement { command } else { Command::No };
                 self.unary()?
             };
             return Ok(node!(self, UnaryCall, s, { operator: op, receiver: e }));
         }
         self.command_ok = command;
         let e = self.primary()?;
-        self.command_ok = false;
+        self.command_ok = Command::No;
+        if matches!(self.c.ast.kind(e), K::Alias | K::Undef) {
+            return Ok(e);
+        }
         let e = self.postfix(s, e, command)?;
         // A target directly before `=` is assigned to, whatever surrounds it: `a && b = 1`.
         if self.c.tok.nl || !self.is(Tk::Punct) || !self.text().ends_with('=') || !self.is_target(e) {
             return Ok(e);
         }
+        // `foo x = bar 1` is not allowed, unlike `y = x = bar 1`.
+        let command = if command >= Command::Value { Command::Value } else { Command::No };
         let t = self.text();
         if t == "=" {
             let target = self.to_target(e)?;
@@ -1013,7 +1055,7 @@ impl<'a> Rb<'a> {
     fn command_args(&mut self) -> R<Vec<NodeId>> {
         let saved = std::mem::replace(&mut self.no_do, true);
         let multi = std::mem::take(&mut self.multi_ok);
-        self.command_ok = false;
+        self.command_ok = Command::No;
         let r = self.nest(|p| p.arg_list(None, true));
         self.no_do = saved;
         self.multi_ok = multi;
@@ -1038,11 +1080,17 @@ impl<'a> Rb<'a> {
             }
             let s = self.start();
             if self.at("*") {
+                if !pairs.is_empty() {
+                    return self.fail("`*` cannot follow keyword arguments");
+                }
                 v.push(self.splat()?);
             } else if self.at("&") {
                 self.bump();
                 let e = if self.at(")") { None } else { Some(self.arg()?) };
                 v.push(node!(self, BlockArgument, s, { expression: e }));
+                if self.at(",") && !self.c.tok.nl {
+                    return self.fail("Nothing can follow a block argument");
+                }
             } else if self.at("...") && matches!(self.peek().0, ")" | ",") {
                 self.bump();
                 v.push(node!(self, ForwardingArguments, s, {}));
@@ -1053,8 +1101,12 @@ impl<'a> Rb<'a> {
                 pairs.push(p);
             } else {
                 // `foo bar 1` and `foo(bar 1)`, but not `foo 1, bar 2` or `[bar 1]`.
-                self.command_ok = commands && v.is_empty() && pairs.is_empty();
-                let e = if close.is_some() { self.not_or_arg()? } else { self.arg()? };
+                self.command_ok = match close {
+                    _ if !commands || !v.is_empty() || !pairs.is_empty() => Command::No,
+                    Some("]") => Command::Paren,
+                    _ => Command::Argument,
+                };
+                let e = self.arg()?;
                 if self.op("=>") {
                     self.bump();
                     let value = self.arg()?;
@@ -1062,8 +1114,10 @@ impl<'a> Rb<'a> {
                         pairs_start = s;
                     }
                     pairs.push(node!(self, Pair, s, { key: e, value: value }));
-                } else {
+                } else if pairs.is_empty() {
                     v.push(e);
+                } else {
+                    return self.fail(format!("Expected `=>` but found {}", self.found()));
                 }
             }
             if !(if close.is_some() { self.at(",") } else { self.op(",") }) {
@@ -1080,14 +1134,6 @@ impl<'a> Rb<'a> {
             v.insert(at, h);
         }
         Ok(v)
-    }
-
-    fn not_or_arg(&mut self) -> R<NodeId> {
-        if self.at("not") && !self.at_label() {
-            self.not_expr()
-        } else {
-            self.arg()
-        }
     }
 
     /// `key: value`, `"key": value`, `key:` or `**hash`, if one starts here.
@@ -1181,6 +1227,7 @@ impl<'a> Rb<'a> {
             }
         }
         self.expect("|")?;
+        self.unique_names(&list, &locals);
         Ok(node!(self, Parameters, s, { parameters: list, locals: Opt(locals) }))
     }
 
@@ -1196,7 +1243,7 @@ impl<'a> Rb<'a> {
     /// Formal parameters up to `close` (not consumed).
     fn params(&mut self, close: &str) -> R<Vec<NodeId>> {
         let mut v = Vec::new();
-        let mut keywords = false;
+        let mut last = 0;
         loop {
             if self.at(close) || self.at(";") || (close.is_empty() && self.c.tok.nl && v.is_empty()) {
                 break;
@@ -1238,15 +1285,21 @@ impl<'a> Rb<'a> {
                     node!(self, RequiredParameter, s, { name: name })
                 }
             });
-            let kind = self.c.ast.kind(v[v.len() - 1]);
-            let positional = matches!(kind, K::RequiredParameter | K::OptionalParameter | K::RestParameter | K::DestructuredParameter);
-            if positional && keywords {
-                return Err(Box::new(Diagnostic {
-                    message: "Positional parameters must come before keyword and block parameters".into(),
-                    span: Span::new(s, self.c.prev_end),
-                }));
+            // Required, optional, rest, required again, keywords, keyword rest and block, in this order.
+            let rank = match self.c.ast.kind(v[v.len() - 1]) {
+                K::RequiredParameter | K::DestructuredParameter if last == 0 => 0,
+                K::RequiredParameter | K::DestructuredParameter => 3,
+                K::OptionalParameter => 1,
+                K::RestParameter => 2,
+                K::KeywordParameter => 4,
+                K::BlockParameter => 6,
+                _ => 5,
+            };
+            if rank < last || (rank == last && !matches!(rank, 0 | 1 | 3 | 4)) {
+                let span = Span::new(s, self.c.prev_end);
+                return Err(Box::new(Diagnostic { message: "This parameter cannot follow the ones before it".into(), span }));
             }
-            keywords |= !positional;
+            last = rank;
             if !self.eat(",") {
                 break;
             }
@@ -1256,6 +1309,24 @@ impl<'a> Rb<'a> {
             }
         }
         Ok(v)
+    }
+
+    /// Reports names used twice, except those starting with `_`.
+    fn unique_names(&mut self, parameters: &[NodeId], locals: &[NodeId]) {
+        let mut seen: Vec<&str> = Vec::new();
+        let mut todo: Vec<NodeId> = locals.iter().chain(parameters.iter().rev()).copied().collect();
+        while let Some(n) = todo.pop() {
+            todo.extend(self.c.ast.raw_list(n, "parameters").into_iter().rev());
+            let Some(Raw::Text(t)) = self.c.ast.raw(n, "name") else { continue };
+            let name = self.c.slice(t.start, t.end);
+            if name.starts_with('_') {
+                continue;
+            }
+            if seen.contains(&name) {
+                self.report(t, "This parameter name is already used");
+            }
+            seen.push(name);
+        }
     }
 
     fn destructured(&mut self) -> R<NodeId> {
@@ -1284,25 +1355,48 @@ impl<'a> Rb<'a> {
     }
 
     /// Arguments and block after a method name.
-    fn call_rest(&mut self, commands: bool) -> R<(Option<Vec<NodeId>>, Option<NodeId>)> {
+    fn call_rest(&mut self, commands: Command) -> R<(Option<Vec<NodeId>>, Option<NodeId>)> {
         let mut args = None;
         let mut command = false;
         if self.at("(") && !self.spaced() {
             args = Some(self.paren_args()?);
-        } else if commands && self.command_arg_ahead() {
+        } else if commands != Command::No && self.command_arg_ahead() {
             args = Some(self.command_args()?);
             command = true;
+        } else if commands == Command::No {
+            self.no_argument()?;
         }
         // Braces belong to the last argument, except in `foo (1) { }`.
         let parenthesised = self.c.src[..self.c.prev_end as usize].ends_with(')');
-        let block = if command && self.at("{") && !parenthesised { None } else { self.block()? };
+        let block = if command && ((self.at("{") && !parenthesised) || (self.at("do") && commands == Command::Paren)) {
+            None
+        } else {
+            self.block()?
+        };
         if command {
             self.command_end = self.c.prev_end;
+            if block.is_some() {
+                self.do_end = self.c.prev_end;
+            }
         }
         Ok((args, block))
     }
 
-    fn postfix(&mut self, s: u32, first: NodeId, commands: bool) -> R<NodeId> {
+    /// Fails for `[foo -1]`: Ruby reads `-1` as an argument here, although one is not allowed.
+    fn no_argument(&mut self) -> R<()> {
+        if self.c.tok.nl || !self.spaced() || !self.is(Tk::Punct) || self.at("(") {
+            return Ok(());
+        }
+        let ternary = std::mem::replace(&mut self.in_ternary, false);
+        let ahead = self.command_arg_ahead();
+        self.in_ternary = ternary;
+        if ahead {
+            return self.fail(format!("A call needs parentheses here before {}", self.found()));
+        }
+        Ok(())
+    }
+
+    fn postfix(&mut self, s: u32, first: NodeId, commands: Command) -> R<NodeId> {
         let mut e = first;
         loop {
             // A leading dot continues the previous line.
@@ -1334,9 +1428,12 @@ impl<'a> Rb<'a> {
                     let t = self.bump();
                     let name = Span::new(t.start, t.end);
                     // `Foo::Bar "x"` is a call.
-                    e = if commands && self.command_arg_ahead() {
+                    e = if commands != Command::No && self.command_arg_ahead() {
                         self.finish_call(s, e, false, name, commands)?
                     } else {
+                        if commands == Command::No {
+                            self.no_argument()?;
+                        }
                         node!(self, ConstantPath, s, { parent: e, name: name })
                     };
                     continue;
@@ -1357,7 +1454,7 @@ impl<'a> Rb<'a> {
         }
     }
 
-    fn finish_call(&mut self, s: u32, receiver: NodeId, safe: bool, name: Span, commands: bool) -> R<NodeId> {
+    fn finish_call(&mut self, s: u32, receiver: NodeId, safe: bool, name: Span, commands: Command) -> R<NodeId> {
         let (args, block) = self.call_rest(commands)?;
         Ok(
             node!(self, MethodCall, s, { receiver: receiver, safe: Opt(safe), name: name, arguments: args_raw(args, &mut self.c.ast), block: Opt(block) }),
@@ -1384,7 +1481,9 @@ impl<'a> Rb<'a> {
             return Ok(Span::new(t.start, t.end));
         }
         if matches!(self.c.tok.kind, Tk::Punct | Tk::Str) {
-            if let Some(op) = OP_NAMES.iter().find(|o| self.c.src[s..].starts_with(**o)) {
+            // The whole operator has to be a name: not `&&` or `+=`.
+            let whole = (self.c.tok.end - self.c.tok.start) as usize;
+            if let Some(op) = OP_NAMES.iter().find(|o| self.c.src[s..].starts_with(**o) && o.len() >= whole) {
                 self.c.pos = s + op.len();
                 self.c.tok.end = self.c.pos as u32;
                 let t = self.bump();
@@ -1430,7 +1529,7 @@ impl<'a> Rb<'a> {
         // `a { }` and `A { }` are calls whatever `a` and `A` are.
         let block = self.op("{") || (self.op("do") && !self.no_do);
         // So is `a b`, but `a -1` and `a [1]` are operators if `a` is a variable.
-        let argument = command
+        let argument = command != Command::No
             && !self.c.tok.nl
             && (matches!(self.c.tok.kind, Tk::Num | Tk::Str | Tk::Special)
                 || self.at_any(&["->", "!", "~", "("])
@@ -1438,7 +1537,10 @@ impl<'a> Rb<'a> {
         if self.is_local(text) && !block && !argument && !(self.at("(") && !self.spaced()) {
             return Ok(node!(self, LocalVariable, s, { name: name }));
         }
-        if constant && !block && !(self.at("(") && !self.spaced()) && !(command && self.command_arg_ahead()) {
+        if constant && !block && !(self.at("(") && !self.spaced()) && !(command != Command::No && self.command_arg_ahead()) {
+            if command == Command::No {
+                self.no_argument()?;
+            }
             return Ok(node!(self, Constant, s, { name: name }));
         }
         let (args, block) = self.call_rest(command)?;
@@ -1546,6 +1648,7 @@ impl<'a> Rb<'a> {
                         }
                     }
                     p.expect(")")?;
+                    p.unique_names(&list, &locals);
                     params = Some(node!(p, Parameters, ps, { parameters: list, locals: Opt(locals) }));
                 } else if !p.at_any(&["{", "do"]) {
                     p.no_do = true;
@@ -2012,6 +2115,9 @@ impl<'a> Rb<'a> {
             "begin" => {
                 self.bump();
                 let (body, rescues, orelse, ensure) = self.fresh(Self::rescue_body)?;
+                if rescues.is_empty() && orelse.is_some() {
+                    return self.fail("`else` needs a `rescue` before it");
+                }
                 self.expect("end")?;
                 Ok(node!(self, Begin, s, { body: body, rescues: Opt(rescues), else: Opt(orelse), ensure: Opt(ensure) }))
             }
@@ -2023,7 +2129,15 @@ impl<'a> Rb<'a> {
                     return self.fail("A hash without braces cannot follow this keyword");
                 }
                 // Unlike other commands, these leave a `do` block to their argument.
-                let args = if self.ends_value() { Vec::new() } else { self.nest(|p| p.arg_list(None, true))? };
+                let args = if self.ends_value() {
+                    Vec::new()
+                } else if command == Command::No {
+                    return self.fail(format!("`{word}` with a value needs parentheses here"));
+                } else {
+                    let v = self.nest(|p| p.arg_list(None, true))?;
+                    self.command_end = self.c.prev_end;
+                    v
+                };
                 Ok(match word {
                     "return" => node!(self, Return, s, { arguments: args }),
                     "break" => node!(self, Break, s, { arguments: args }),
@@ -2034,8 +2148,10 @@ impl<'a> Rb<'a> {
                 self.bump();
                 let args = if self.at("(") && !self.spaced() {
                     self.paren_args()?
-                } else if command && self.command_arg_ahead() {
-                    self.command_args()?
+                } else if command != Command::No && self.command_arg_ahead() {
+                    let v = self.command_args()?;
+                    self.command_end = self.c.prev_end;
+                    v
                 } else {
                     Vec::new()
                 };
@@ -2050,6 +2166,10 @@ impl<'a> Rb<'a> {
                 self.bump();
                 let new = self.alias_name()?;
                 let old = self.alias_name()?;
+                let global = |n: NodeId| self.c.ast.kind(n) == K::GlobalVariable;
+                if global(new) != global(old) || (global(old) && !(self.is_target(new) && self.is_target(old))) {
+                    return Err(Box::new(Diagnostic { message: "This name cannot be aliased".into(), span: self.c.ast.span(old) }));
+                }
                 Ok(node!(self, Alias, s, { name: new, original: old }))
             }
             "undef" => {
@@ -2062,6 +2182,9 @@ impl<'a> Rb<'a> {
                 Ok(node!(self, Undef, s, { names: v }))
             }
             "BEGIN" | "END" => {
+                if word == "BEGIN" && self.scopes.len() > 1 {
+                    return self.fail("`BEGIN` is only allowed at the top level");
+                }
                 self.bump();
                 self.expect("{")?;
                 let body = self.fresh(|p| Ok(p.statements()))?;
@@ -2243,9 +2366,7 @@ impl<'a> Rb<'a> {
             if !self.eat("::") {
                 self.expect(".")?;
             }
-        } else if matches!(self.c.tok.kind, Tk::Word | Tk::Special)
-            && (self.after() == b'.' || matches!(self.peek(), ("." | "::", t) if !t.nl))
-        {
+        } else if matches!(self.c.tok.kind, Tk::Word | Tk::Special) && matches!(self.peek(), ("." | "::", t) if !t.nl) {
             let rs = self.start();
             let text = self.text();
             let t = self.bump();
@@ -2268,6 +2389,13 @@ impl<'a> Rb<'a> {
             self.bump();
         }
         let name = self.method_name(true)?;
+        let outer = std::mem::replace(&mut self.in_def, true);
+        let r = self.def_rest(s, receiver, name);
+        self.in_def = outer;
+        r
+    }
+
+    fn def_rest(&mut self, s: u32, receiver: Option<NodeId>, name: Span) -> R<NodeId> {
         self.nest(|p| {
             p.scoped(false, |p| {
                 let ps = p.start();
@@ -2276,18 +2404,27 @@ impl<'a> Rb<'a> {
                     p.bump();
                     let v = p.params(")")?;
                     p.expect(")")?;
+                    p.unique_names(&v, &[]);
                     params = Some(node!(p, Parameters, ps, { parameters: v }));
                 } else if !p.c.tok.nl && !p.at_any(&["=", ";"]) {
                     let v = p.params("")?;
                     if !p.c.tok.nl && !p.at(";") {
                         return p.fail(format!("Expected a new line but found {}", p.found()));
                     }
+                    p.unique_names(&v, &[]);
                     params = Some(node!(p, Parameters, ps, { parameters: v }));
                 }
                 if p.op("=") {
                     p.bump();
                     let bs = p.start();
-                    let mut e = if p.at("not") { p.not_expr()? } else { p.command_arg()? };
+                    let mut e = if p.at("not") {
+                        p.not_expr()?
+                    } else {
+                        p.command_ok = Command::Paren;
+                        let e = p.arg();
+                        p.command_ok = Command::No;
+                        e?
+                    };
                     if p.op("rescue") {
                         p.bump();
                         let r = p.arg()?;
@@ -2330,6 +2467,16 @@ impl<'a> Rb<'a> {
     }
 
     fn class_or_module(&mut self) -> R<NodeId> {
+        if self.in_def && !(self.at("class") && self.peek().0 == "<<") {
+            return self.fail("Classes and modules cannot be defined in a method");
+        }
+        let outer = std::mem::replace(&mut self.in_def, false);
+        let r = self.class_rest();
+        self.in_def = outer;
+        r
+    }
+
+    fn class_rest(&mut self) -> R<NodeId> {
         let s = self.start();
         let module = self.at("module");
         self.bump();
@@ -2358,7 +2505,11 @@ impl<'a> Rb<'a> {
         };
         let sup = if !module && self.op("<") {
             self.bump();
-            Some(self.expr()?)
+            let e = self.expr()?;
+            if !self.c.tok.nl && !self.at(";") {
+                return self.fail(format!("Expected a new line but found {}", self.found()));
+            }
+            Some(e)
         } else {
             None
         };

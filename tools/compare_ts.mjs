@@ -1,11 +1,13 @@
 // Compares polyparse with the TypeScript compiler: which files are accepted,
 // and the kind and position of every node both trees represent alike.
-// Usage: node tools/compare_ts.mjs <typescript 7.1 package folder> <tsc program> <dir> [max files]
+// Usage: node tools/compare_ts.mjs <typescript 7.1 package folder> <tsc program> <dir> [max files] [--grammar]
+//   --grammar  also count the grammar errors that TypeScript's checker reports, not its parser
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath, pathToFileURL } from 'node:url';
-const [pkg, tsc, dir, max = '1500'] = process.argv.slice(2);
+const grammar = process.argv.includes('--grammar');
+const [pkg, tsc, dir, max = '1500'] = process.argv.slice(2).filter((a) => a !== '--grammar');
 const load = (p) => import(pathToFileURL(path.resolve(pkg, 'dist', p)).href);
 const { API } = await load('api/sync/api.js'), { SyntaxKind } = await load('ast/index.js'), { skipTrivia } = await load('ast/scanner.js');
 const api = new API({ tsserverPath: tsc, cwd: path.resolve(dir) });
@@ -42,15 +44,18 @@ for (const [k, v] of Object.entries(same)) {
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'target/release/examples/dump');
 const stats = { same: 0, bothReject: 0, weReject: 0, weAccept: 0, differ: 0, nodes: 0 };
 let shown = 0;
-const show = (m) => shown++ < 25 && console.log(m);
+const show = (m) => shown++ < +(process.env.SHOW ?? 25) && console.log(m);
 for (let i = 0; i < files.length; i += 100) {
   const batch = files.slice(i, i + 100);
   const r = spawnSync(bin, ['--utf16'], { input: batch.join('\n'), maxBuffer: 2 ** 31 });
   if (r.status !== 0) throw new Error('dump failed: ' + r.stderr);
-  const snapshot = api.createSnapshot({ createPrograms: [{ rootFiles: batch, compilerOptions: { noLib: true, noResolve: true, noCheck: true, allowJs: true, jsx: 1, types: [] } }] });
+  const snapshot = api.createSnapshot({ createPrograms: [{ rootFiles: batch, compilerOptions: { noLib: true, noResolve: true, noCheck: !grammar, allowJs: true, jsx: 1, types: [] } }] });
   const program = snapshot.getProjects()[0].program;
   const errors = new Map();
-  for (const d of program.getSyntacticDiagnostics()) if (!errors.has(path.resolve(d.fileName))) errors.set(path.resolve(d.fileName), d);
+  const found = [...program.getSyntacticDiagnostics()];
+  // Codes from 1000 to 1999 are about syntax, whichever part of the compiler reports them.
+  if (grammar) found.push(...program.getSemanticDiagnostics().filter((d) => d.code < 2000));
+  for (const d of found) if (!errors.has(path.resolve(d.fileName))) errors.set(path.resolve(d.fileName), d);
   let from = 0;
   while (from < r.stdout.length) {
     const to = r.stdout.indexOf(10, from);

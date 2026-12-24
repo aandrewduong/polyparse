@@ -44,7 +44,7 @@ the script again after the fix. Each one explains its usage at the top and needs
 | TypeScript | `tools/compare_ts.mjs` | The `typescript` 7.1 package and its `tsc` program |
 | Python | `tools/compare_cpython.py` | CPython 3.15 |
 | Java | `tools/compare_javac.js` | JDK 27 |
-| Rust | `tools/compare_rustc.js` | rustc |
+| Rust | `tools/compare_rustc_trees.js`, and `tools/compare_rustc.js` for altered snippets | rustc |
 | Ruby | `tools/compare_prism.mjs` | The `@ruby/prism` package |
 | Go | `tools/compare_go/main.go` | Go 1.27 |
 
@@ -52,6 +52,9 @@ the script again after the fix. Each one explains its usage at the top and needs
   missed.
 - Use the newest release of each language. New syntax often shows up in its own library first.
 - Check that a script compared as many files as you gave it.
+- Matching on valid code says nothing about broken code. `tools/mutate.js` writes snippets with one token changed for the
+  scripts to compare. Those for Go, Python and Ruby have this built in or accept its output.
+- Rejecting valid code is worse than accepting broken code. After adding a rule, run the script on a whole library.
 - A script may smooth over a naming difference between the two trees. It must not hide a difference in structure.
 - Add a case to `tests/syntax.rs` for code to accept or reject, or `tests/tree.rs` for the shape of a tree.
 - When adding a language, add a sample to `tests/robust.rs`, which feeds every sample to every parser.

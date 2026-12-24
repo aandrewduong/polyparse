@@ -28,6 +28,10 @@ pub(crate) struct Js<'a> {
     no_type_args: bool,
     /// Offsets of `(`/`<` already known not to start an arrow function.
     not_arrow: HashSet<u32>,
+    /// Offsets of parenthesised expressions that would be patterns without the parentheses.
+    paren: HashSet<u32>,
+    /// At the top level of a module or namespace, where `import` and `export` may appear.
+    top: bool,
     /// Offsets of `{a = 1}` shorthands awaiting reinterpretation as patterns.
     cover: Vec<u32>,
 }
@@ -47,6 +51,8 @@ pub(crate) fn parse<'a>(src: &'a str, stack: u32, o: JsOptions) -> Core<'a> {
         in_cond: false,
         no_type_args: false,
         not_arrow: HashSet::new(),
+        paren: HashSet::new(),
+        top: false,
         cover: Vec::new(),
     };
     p.program();

@@ -55,10 +55,11 @@ The `tools/compare_*` scripts check polyparse against each language's reference 
 | Java | 27 | javac 27 | 1,268 of 1,268 |
 | Ruby | 4.0 | Prism 2.3 | 1,540 of 1,540 |
 | Go | 1.27 | `go/parser` 1.27 | 11,508 of 11,508 |
-| Rust | 2024 edition and earlier | rustc 1.100 | Accept or reject only, see below |
+| Rust | 2024 edition and earlier | rustc 1.100 | 2,739 of 2,739 |
 
-For Rust, polyparse accepts all 3,005 files of the standard library's source, unstable syntax included, and agrees with
-rustc on 694 of 700 snippets altered from it.
+They also run on thousands of snippets with one token changed, to find broken code that polyparse wrongly accepts. That
+was 0 of 4,000 for Java, 0 of 3,000 for JavaScript, 1 of 3,000 for TypeScript and 55 of 12,113 for Ruby, whose snippets
+include made-up combinations.
 
 Go is compared on every field and position, and JavaScript on the whole tree. The others are compared on the kind and
 position of their nodes, plus names and values where the script maps them. JSX has only hand-written tests.
@@ -84,9 +85,9 @@ Eclipse JDT for Java and Prism for Ruby. To see them for some code, print its tr
 
 ## Limits
 
-- It checks syntax, not meaning. Undefined exports, duplicate declarations, types and invalid regular expressions are
-  not reported.
-- Some misplaced Ruby is accepted, such as `x = foo 1 or 2`, which Ruby itself rejects.
+- It checks syntax, not meaning. Types, duplicate or undefined names, `break` outside a loop, strict-mode names and what
+  is inside a regular expression are not checked, although JavaScript engines report most of these before running code.
+- Some unlikely combinations of Ruby calls without parentheses are accepted, although Ruby rejects them.
 - A few invalid Rust literals and pre-2018 parameters are accepted, such as `fn f(&mutself)`.
 - Fields are looked up by name at run time. Unlike oxc there is no struct per node type, so the compiler does not catch
   a misspelt field.

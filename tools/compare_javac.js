@@ -22,12 +22,12 @@ const kinds = new Set([...fs.readFileSync(path.join(__dirname, 'JavacDump.java')
 const theirs = new Map();
 let cur;
 for (const l of run(path.join(jdk, 'bin/java'), [path.join(__dirname, 'JavacDump.java')], files.join('\n')).toString().split(/\r?\n/)) {
-  if (l.startsWith('F\t')) { const [, p, e] = l.split('\t'); theirs.set(p, (cur = { errors: +e, nodes: new Map() })); }
+  if (l.startsWith('F\t')) { const [, p, e, message] = l.split('\t'); theirs.set(p, (cur = { errors: +e, message, nodes: new Map() })); }
   else if (l) cur.nodes.set(l, (cur.nodes.get(l) || 0) + 1);
 }
 const stats = { same: 0, bothReject: 0, weReject: 0, weAccept: 0, differ: 0, nodes: 0 };
 let shown = 0;
-const show = (m) => shown++ < 12 && console.log(m.slice(0, 500));
+const show = (m) => shown++ < +(process.env.SHOW ?? 12) && console.log(m.slice(0, 500));
 for (let i = 0; i < files.length; i += 100) {
   const out = run(path.join(__dirname, '..', 'target/release/examples/dump'), ['--utf16'], files.slice(i, i + 100).join('\n'));
   for (let from = 0, to; from < out.length; from = to + 1) {
@@ -36,7 +36,7 @@ for (let i = 0; i < files.length; i += 100) {
     if (t.errors || o.errors.length) {
       const k = t.errors ? (o.errors.length ? 'bothReject' : 'weAccept') : 'weReject';
       stats[k]++;
-      if (k !== 'bothReject') show(`${k} ${o.path} ${o.errors[0] || ''}`);
+      if (k !== 'bothReject') show(`${k} ${o.path} ${o.errors[0] || t.message}`);
       continue;
     }
     const ours = new Map();

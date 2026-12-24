@@ -109,6 +109,15 @@ impl<'a> Js<'a> {
                 b'\\' if self.c.byte(1) == b'u' => {
                     kind = Tk::Special;
                     self.c.pos += 2;
+                    let first = self.c.pos == s + 2 || (self.c.pos == s + 3 && self.c.src[s..].starts_with('#'));
+                    let digits = match self.c.rest().strip_prefix('{') {
+                        Some(r) => &r[..r.find('}').unwrap_or(0)],
+                        None => self.c.rest().get(..4).unwrap_or(""),
+                    };
+                    let c = u32::from_str_radix(digits, 16).ok().and_then(char::from_u32);
+                    if !c.is_some_and(|c| c == '$' || if first { is_ident_start(c) } else { is_ident_char(c) }) {
+                        return self.bad(s, nl, "Invalid unicode escape in a name");
+                    }
                     if self.c.byte(0) == b'{' {
                         match self.c.rest().find('}') {
                             Some(i) => self.c.pos += i + 1,
@@ -172,11 +181,24 @@ impl<'a> Js<'a> {
             }
         }
         if self.c.byte(0) == b'n' {
+            let t = &self.c.src[s..self.c.pos];
+            if radix == 10 && (t.contains(['.', 'e', 'E']) || (t.len() > 1 && t.starts_with('0'))) {
+                return self.bad(s, nl, "Only integers can be `BigInt`s");
+            }
             self.c.pos += 1;
         }
         let e = self.c.pos;
         let text = &self.c.src[s..e];
-        if text.contains("__") || text.ends_with('_') {
+        let odd = text.contains('_')
+            && (text.starts_with("0_")
+                || text.ends_with("_n")
+                || text[1..].starts_with("x_")
+                || text[1..].starts_with("X_")
+                || ["o_", "O_", "b_", "B_", "._", "_.", "e_", "E_", "_e", "_E", "+_", "-_"]
+                    .iter()
+                    .any(|p| radix != 16 && text.contains(p))
+                || (text.starts_with('0') && radix == 10 && !text.contains(['.', 'e', 'E'])));
+        if odd || text.contains("__") || text.ends_with('_') {
             return self.bad(s, nl, "Misplaced numeric separator");
         }
         self.c.eat_word();
