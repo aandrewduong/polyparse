@@ -1,0 +1,161 @@
+//! JavaScript, TypeScript, JSX and TSX. Produces ESTree / TS-ESTree shaped nodes.
+
+mod expr;
+mod jsx;
+mod lexer;
+mod stmt;
+mod ts;
+
+use crate::common::*;
+use crate::{Diagnostic, JsOptions, Span};
+use std::collections::HashSet;
+
+pub(crate) struct Js<'a> {
+    pub c: Core<'a>,
+    ts: bool,
+    jsx: bool,
+    module: bool,
+    /// Ambient (`.d.ts` or `declare`) context: bodies and initialisers optional.
+    ambient: bool,
+    in_async: bool,
+    in_gen: bool,
+    in_fn: bool,
+    no_in: bool,
+    no_cond_type: bool,
+    /// Parsing the middle operand of `a ? b : c`.
+    in_cond: bool,
+    /// Parsing a class `extends` clause or decorator: `{`/`[` ends it.
+    no_type_args: bool,
+    /// Offsets of `(`/`<` already known not to start an arrow function.
+    not_arrow: HashSet<u32>,
+    /// Offsets of `{a = 1}` shorthands awaiting reinterpretation as patterns.
+    cover: Vec<u32>,
+}
+
+pub(crate) fn parse<'a>(src: &'a str, stack: u32, o: JsOptions) -> Core<'a> {
+    let mut p = Js {
+        c: Core::new(src, stack),
+        ts: o.typescript,
+        jsx: o.jsx,
+        module: o.module,
+        ambient: o.definition,
+        in_async: o.module,
+        in_gen: false,
+        in_fn: false,
+        no_in: false,
+        no_cond_type: false,
+        in_cond: false,
+        no_type_args: false,
+        not_arrow: HashSet::new(),
+        cover: Vec::new(),
+    };
+    p.program();
+    p.c
+}
+
+impl<'a> Js<'a> {
+    common_methods!();
+
+    /// Current token is an identifier usable as a binding or reference.
+    fn is_ident(&self) -> bool {
+        match self.c.tok.kind {
+            Tk::Special => !self.text().starts_with('#'),
+            Tk::Word => {
+                let t = self.text();
+                !is_reserved(t) && !(t == "await" && self.in_async) && !(t == "yield" && self.in_gen)
+            }
+            _ => false,
+        }
+    }
+
+    /// Any identifier name, keywords included.
+    fn is_name(&self) -> bool {
+        self.is(Tk::Word) || (self.is(Tk::Special) && !self.text().starts_with('#'))
+    }
+
+    /// Consumes an automatic or explicit semicolon.
+    fn semi(&mut self) -> R<()> {
+        if self.eat(";") || self.at("}") || self.is(Tk::Eof) || self.c.tok.nl {
+            Ok(())
+        } else {
+            self.fail(format!("Expected a semicolon but found {}", self.found()))
+        }
+    }
+
+    /// Runs `f` with function-level context replaced.
+    fn in_function<T>(&mut self, is_async: bool, is_gen: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let saved = (self.in_async, self.in_gen, self.in_fn, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type);
+        (self.in_async, self.in_gen, self.in_fn) = (is_async, is_gen, true);
+        (self.no_in, self.in_cond, self.no_type_args, self.no_cond_type) = (false, false, false, false);
+        let r = f(self);
+        (self.in_async, self.in_gen, self.in_fn, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type) = saved;
+        r
+    }
+
+    /// Runs `f` inside brackets, where `in` and arrows are unambiguous again.
+    fn bracketed<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
+        let saved = (self.no_in, self.in_cond, self.no_type_args);
+        (self.no_in, self.in_cond, self.no_type_args) = (false, false, false);
+        let r = f(self);
+        (self.no_in, self.in_cond, self.no_type_args) = saved;
+        r
+    }
+
+    /// Tries `f`, rewinding completely if it fails.
+    fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> Option<T> {
+        let m = self.c.mark();
+        let cover = self.cover.len();
+        let depth = self.c.depth;
+        match f(self) {
+            Ok(v) => Some(v),
+            Err(_) => {
+                self.c.reset(m);
+                self.c.depth = depth;
+                self.cover.truncate(cover);
+                None
+            }
+        }
+    }
+}
+
+fn is_reserved(t: &str) -> bool {
+    matches!(
+        t,
+        "break"
+            | "case"
+            | "catch"
+            | "class"
+            | "const"
+            | "continue"
+            | "debugger"
+            | "default"
+            | "delete"
+            | "do"
+            | "else"
+            | "enum"
+            | "export"
+            | "extends"
+            | "false"
+            | "finally"
+            | "for"
+            | "function"
+            | "if"
+            | "import"
+            | "in"
+            | "instanceof"
+            | "new"
+            | "null"
+            | "return"
+            | "super"
+            | "switch"
+            | "this"
+            | "throw"
+            | "true"
+            | "try"
+            | "typeof"
+            | "var"
+            | "void"
+            | "while"
+            | "with"
+    )
+}

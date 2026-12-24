@@ -1,0 +1,14 @@
+[package]
+name = "polyparse"
+version = "0.1.0"
+edition = "2021"
+description = "Hand-written, dependency-free parsers for JavaScript, TypeScript, Python, Java, Rust, Ruby and Go"
+license = "MIT"
+
+[profile.release]
+lto = true
+codegen-units = 1
+debug = 1
+
+[profile.dev]
+opt-level = 1

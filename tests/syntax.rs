@@ -1,0 +1,429 @@
+//! Snippets each language must accept or reject.
+
+use polyparse::{Language, Source, SourceType};
+
+fn errors(ty: SourceType, src: &str) -> Vec<String> {
+    Source::from_str(src, ty).parse().diagnostics.iter().map(|d| d.render("test", src)).collect()
+}
+
+#[track_caller]
+fn accept(ty: SourceType, all: &[&str]) {
+    let bad: Vec<_> = all.iter().filter_map(|s| errors(ty, s).into_iter().next()).collect();
+    assert!(bad.is_empty(), "rejected valid code:\n{}", bad.join("\n"));
+}
+
+#[track_caller]
+fn reject(ty: SourceType, all: &[&str]) {
+    let bad: Vec<_> = all.iter().filter(|s| errors(ty, s).is_empty()).collect();
+    assert!(bad.is_empty(), "accepted invalid code: {bad:#?}");
+}
+
+fn lang(l: Language) -> SourceType {
+    SourceType::new(l)
+}
+
+#[test]
+fn javascript() {
+    let t = lang(Language::JavaScript);
+    accept(t, &[
+        "a = b\n/c/g.d",
+        "x = a++ / 2; y = /=/.test(z); if (a) /re/.exec(b)",
+        "`a${`b${c}`}d`; tag`\\u`; a?.b?.[c]?.(d) ?? e",
+        "((a, b = 1, {c, ...d}, [e,,f]) => ({}))(...g)",
+        "async () => { for await (const x of y) await z; }",
+        "async (x) => x; async x => x; async(x); async\nfoo()",
+        "class A extends B { #x = 1; static { this.y = 2 } get a() { return #x in this } static async *[b]() {} 'c' = 3; static static }",
+        "let yield_ = function* () { yield; yield* a; yield b }",
+        "label: for (;;) { continue label }",
+        "import a, { b as c, default as d, 'x y' as e } from 'm' with { type: 'json' }; export * as ns from 'n'; export default class {}",
+        "import('x').then(import.meta.url)",
+        "({ get, set, async, get a() {}, set a(b) {}, async *b() {}, [c]: d, 'e': f, 1: g, __proto__: null })",
+        "[a, b.c, ...d[0]] = [...x]; ({ a, b: { c = 1 }, ...d } = e)",
+        "1_000n + 0xFFn + .5e-3 + 0b11 + 0o17; a ** -b; (-a) ** b",
+        "do x(); while (0) y()",
+        "const a = <div a='1' {...b} c={d}>text &amp; {e} <></> <A.B x:y='z' /></div>",
+        "function f() { new.target } new a.b(c).d; new (f())(); new x",
+        "if (a) ; else b; var let_; of = 1; get = 2",
+        "a\n++b\n--c",
+        "a ?? (b || c) ?? d; (a && b) ?? c",
+        "#!/usr/bin/env node\nx",
+        "x = {}\n[1].a\n;(1)",
+    ]);
+    reject(
+        t,
+        &[
+            "a b",
+            "let x = ;",
+            "if (a",
+            "{",
+            "-a ** b",
+            "a ?? b || c",
+            "a && b ?? c",
+            "x = {a: 1, b: }",
+            "1 = 2",
+            "class A { constructor",
+            "`${a",
+            "/a",
+            "'a\nb'",
+            "await: 1",
+            "a => {} ()",
+            "for (const x of y, z);",
+            "<a></b>",
+            "new a?.b()",
+            "class extends B {}",
+        ],
+    );
+}
+
+#[test]
+fn typescript() {
+    let t = lang(Language::TypeScript);
+    accept(t, &[
+        "let x: Map<string, Array<number>> = new Map<string, number[]>()",
+        "f<T>(x); a < b > c; a<b>`t`; const g = f<string>; x as unknown as T; y satisfies U; z!; <T>w",
+        "type A<in out T extends K = D> = T extends (infer U extends string)[] ? U : never",
+        "type M = { readonly [K in keyof T as `x${K}`]?: T[K] }; type N = { -readonly [K in T]-?: K }",
+        "type F = new (...a: any[]) => void; type G = abstract new () => T; type H = (this: X, a?: b) => asserts a is c",
+        "interface A<T> extends B<T>, C.D { (x: a): b; new (y): z; m?<U>(p: U): void; readonly q: r; [k: string]: v; get g(): h; set g(v) }",
+        "abstract class A<T> extends B<T> implements C, D { private readonly x?: number = 1; declare y; constructor(public a, protected override b?) { super() } abstract m(): void; static #p!: q; m2(): void; m2() {} }",
+        "enum E { A, B = 1 << 2, 'c' } declare const enum F {} declare module 'm' { export = x } namespace A.B { export let c }",
+        "import type { A } from 'a'; import { type B, type as as } from 'b'; import x = require('y'); export type { C }; export as namespace Z; import type D, { } from 'd'",
+        "function f(x: string): number; function f(x: any) { return 1 } declare function g(): void; declare global { var z }",
+        "const f = <T,>(x: T): x is T => x; const h = async <T>(x: T): Promise<T> => x",
+        "@dec() class A { @a.b x; @c() m(@d p) {} } let t: [a: string, b?: number, ...c: d[]]",
+        "a ? (b) : c => d; a ? (b, c) : d; let u: unique symbol; let i: import('x').Y<Z>; let q: typeof a.b<c>",
+        "type T = | A | B; type O = -1 | `a` | null; for (const x of <any>y) ;",
+        "using x = y; accessor; class Q { accessor z = 1 }",
+        "x = y as any as Array<Array<Array<number>>>; a?.b!.c; let v = a! + b",
+    ]);
+    accept(t.with_jsx(true), &["const a = <A<string> b={c}>{d as e}</A>; const f = <T,>(x: T) => <div>{x}</div>"]);
+    reject(
+        t,
+        &[
+            "let x: = 1",
+            "type = ;",
+            "interface A { x: }",
+            "enum { A }",
+            "class A { x: number y }",
+            "function f(x: string { }",
+            "let a: Array<number = 1",
+        ],
+    );
+}
+
+#[test]
+fn python() {
+    let t = lang(Language::Python);
+    accept(
+        t,
+        &[
+            "def f(a, /, b: int = 1, *c, d, **e) -> str: ...\n",
+            "x = f'a{b!r:>{w}}{c=}' rf'{d[\"e\"]}' + b'z'\n",
+            "match x:\n    case [1, *_, {'a': b, **c}] | P(q, r=2) as s if t: pass\n    case -1.5 | a.b: pass\n",
+            "match = 1; case = match[0]; type = 2; print(match)\n",
+            "async def f():\n  async with a as b, c: pass\n  async for x in y: await z\n  return [i async for i in j if k]\n",
+            "with (open(a) as b, open(c) as d,): pass\n",
+            "try: pass\nexcept* (A, B) as e: pass\nelse: x\nfinally: y\n",
+            "class A[T: int, *U, **V](B, metaclass=C): x: int = 1\ntype X[T] = list[T]\n",
+            "lambda *a, b=1, **c: (yield)\n",
+            "if (n := len(a)) > 1: a[1:2, ::3, ...] = b,\nelif c: pass\nelse: d\n",
+            "a = b = *c, d; e @= f; not g in h; i is not j; k if l else m\n",
+            "global_ = [\n  1,\n\n# c\n 2]\n\tx\n".trim_end_matches("\tx\n"),
+            "from . import a; from ..b.c import (d as e, f,); import g.h as i\n",
+            "@a.b(c)\n@d\ndef f(): return\n",
+            "if a:\n\tb\n\tif c:\n\t\td\ne",
+            "0xFF + 0b1 + 1_0.5e-3j\n",
+        ],
+    );
+    reject(
+        t,
+        &[
+            "def f(:\n",
+            "if x\n  y\n",
+            "  x\n y\n",
+            "a = = b\n",
+            "f(a=1, b)\n",
+            "x = 'abc\n",
+            "(1, 2\n",
+            "for x y: pass\n",
+            "if a:\nb\n",
+            "1 = x\n",
+            "f'{a'\n",
+            "class A(: pass\n",
+        ],
+    );
+}
+
+#[test]
+fn java() {
+    let t = lang(Language::Java);
+    accept(t, &[
+        "package a.b; import static c.D.*; import e.F; public final class A<T extends B & C> extends D<T> implements E, F {}",
+        "class A { int x = 1, y[] = {1, 2,}; static { } { } A(int... a) throws E { this(); } <T> T f(final T t) { return t; } }",
+        "record P(int x, @N String... y) implements Q { P { } static int z; }",
+        "sealed interface S permits A, B { default void f() {} } non-sealed class A implements S {}",
+        "enum E implements F { A(1) { void f() {} }, @X B, ; int g; }",
+        "@interface A { int x() default 1; String[] y() default {}; }",
+        "class A { void f() { var x = switch (o) { case Integer i when i > 1 -> i; case P(int a, var b) -> { yield a; } case null, default -> 0; }; } }",
+        "class A { void f() { switch (x) { case 1, 2: a(); break; default: } for (int i = 0, j = 1; i < j; i++, j--) ; for (var x : y) {} } }",
+        "class A { Object o = (Runnable & Serializable) () -> {}; Object p = (a) -> b, q = (int a, int b) -> a + b, r = A::new, s = int[]::new, t = List<String>::size; }",
+        "class A { void f() { try (var a = b; c) { } catch (X | Y e) { } finally { } synchronized (z) { } assert a : b; l: while (true) break l; } }",
+        "class A { String s = \"\"\"\n  hi \\\n  \"x\"\n  \"\"\"; char c = '\\u0041'; long l = 0x1FL; double d = 1e-3 + .5f + 0x1p3; }",
+        "class A { int x = a < b ? c : d; boolean y = a instanceof B<?> b && !(c instanceof D); List<List<Integer>> z = new ArrayList<>() {}; int w = b >>> 2; int[][] v = new int[3][]; }",
+        "class A { void f() { a.<T>g().new B(); int yield_ = (int) +1; int k = (b) + 1; X.super.h(); this.<T>i(); } }",
+    ]);
+    reject(
+        t,
+        &[
+            "class A { int x = ; }",
+            "class A { void f( { } }",
+            "class { }",
+            "class A { void f() { return 1 } }",
+            "class A {",
+            "class A { int 1x; }",
+            "class A { void f() { x + 1; } }",
+            "class A { String s = \"a\n\"; }",
+        ],
+    );
+}
+
+#[test]
+fn rust() {
+    let t = lang(Language::Rust);
+    accept(t, &[
+        "#![a] use a::{self, b::*, c as _}; pub(in x::y) mod m { } extern crate z;",
+        "fn f<'a, T: 'a + ?Sized + for<'b> Fn(&'b u8) -> R, const N: usize>(x: &'a mut T, (a, ..): (u8, u8)) -> impl Tr + 'a where T: X<Y = Z> { }",
+        "struct A; struct B(pub u8, C); struct D<T> where T: E { #[f] g: T } enum E { A, B(u8), C { x: u8 } = 3 } union U { a: u8 }",
+        "unsafe impl<T> !Send for A<T> {} impl A { pub const X: u8 = 1; async unsafe extern \"C\" fn f(&mut self) {} type T = u8; }",
+        "trait T: A + B { type X<'a>: C where Self: 'a; const N: u8; fn f(self: Box<Self>) {} }",
+        "fn f() { let Some(x) = y else { return }; if let A | B = c && d {} while let Some(_) = e.pop() {} 'l: loop { break 'l 1; } }",
+        "fn f() { match x { 0..=9 | b'a'..=b'z' => 1, A { b, ref c, .. } if d => { } &(mut e) => 3, [a, .., b] => 4, x @ 1.. => 5, _ => 6, } }",
+        "fn f() { let c = move |x: u8, &y| -> u8 { x }; || a; a.b.0.1; a?.await; x as u8 as u16 > y; (a < b) as u8; a..; ..=b; &&a; *b += -c }",
+        "fn f() { if x == (S { a: 1 }) {} S { a, b: 2, ..c }; Vec::<u8>::new(); <T as U>::V; a::<B>(c); [0u8; 4]; [1, 2,] }",
+        "macro_rules! m { ($($x:expr),* $(,)?) => { $($x)* }; } m![a b, (c)]; fn f() { m! { } m!() + 1; }",
+        "fn f() { r#\"a\"b\"#; b\"x\"; c\"y\"; 'a'; '\\u{41}'; 1_000u64; 1.0e-3f32; 0xFFi8; 1.max(2); r#type; }",
+        "fn f() { if a {} else if b {} else {} match a {} - 1; unsafe { }; const { 1 }; async move { } ; return; }",
+        "static mut X: Option<Box<dyn Fn(u8) -> u8 + Send>> = None; type P = *const fn(u8, ...) -> !; const _: () = ();",
+        "/* a /* b */ c */ /// doc\nfn f() { let x: Vec<Vec<u8>> = y; let z = a >> b; let w = a >= b; w >>= 1; }",
+    ]);
+    reject(
+        t,
+        &[
+            "fn f( {}",
+            "fn f() { let = 1; }",
+            "struct A { x }",
+            "fn f() { a b }",
+            "fn f() { x as usize < y > z",
+            "impl {",
+            "fn f() { match x { 1 2 } }",
+            "let x = 1;",
+            "fn f() { \"abc }",
+            "fn f() { a == b == c; }",
+            "fn f() {};",
+        ],
+    );
+}
+
+#[test]
+fn ruby() {
+    let t = lang(Language::Ruby);
+    accept(t, &[
+        "return :a\nreturn *b\nreturn /x/\nbreak -1\nnext [1]",
+        "foo ? :a : :b\nx = a ? 'b' : 'c'\nx ? y.z : w\nx ? {a: 1} : [b]\n(x ? y : z).a\na.b? ? c : d",
+        "a = b.c ? d : e\nputs(a ? \"#{b}\" : nil)\nx ? 1 : 2 if y",
+        "foo.map(&:bar).each { |a, b = 1, *c, d:, e: 2, **f, &g| a }",
+        "foo do |a, (b, c)|\n x\nrescue E\n y\nelse\n z\nensure\n w\nend",
+        "raise Foo, 'bar' unless x && y || z",
+        "x = [\n  a, # c\n  b\n]\n{\n  a: 1,\n  'b': 2,\n}.each { }",
+        "a = if b\n 1\nelsif c\n 2\nelse\n 3\nend\nb = while x do end",
+        "def a(b:, c: 1, **) = b\ndef a b, c: 1\nend\ndef a.b; end\ndef A.b() end\ndef `(x) end",
+        "foo a, b do end.bar\nfoo(a) do end\nfoo.bar(1) { }.baz\nlambda do |x| end",
+        "case\nwhen a then b\nend\ncase a\nwhen 1; b\nelse c\nend",
+        "case x\nin {a: Integer | nil => b, **rest} then 1\nin [A(1, *), B[c: 2], *] unless z\n 2\nin 'a'.. | ..5 | nil\n 3\nin a, b\n 4\nin A::B\n 5\nend",
+        "x = <<~A.lines.map(&:strip)\n  b #{<<~C}\n    d\n  C\nA\ny",
+        "foo <<~A, b: 1\n  'x\nA\nfoo(<<~A) do |x|\n  \"\nA\n  1\nend",
+        "%w[a b].each { }\n%i(a)\n%q{a {b} c}\n%(a #{b})\n%r{/a}x\na % b\na %b\nx = 5 % 3",
+        "a /b/, c",
+        "$1; $~; $!; $:; @a; @@b; $PROGRAM_NAME; $0",
+        "a.\n  b\na\n  .b\n\n  .c # x\n  .d",
+        "p((1..2).to_a, 1.., (..3))\na[1..]\na[..-2]\na[1, 2]\nx[-1]",
+        "a <<= 1; a **= 2; a &&= b; a ||= c; A::B ||= 1; a[b] ||= []; a.b ||= {}",
+        "foo[:a][:b].c = 1\nfoo.a, @b = 1\na, = b\n*, a = b\n(a, b), c = d\nself.a, self[1] = 2",
+        "begin; a; rescue; b; end until c",
+        "class A::B < C::D; end\nclass ::X; end\nmodule A::B; end\nclass << a; end\nclass A < Struct.new(:a) do end; end",
+        "a and b or not c\nx = (y and z)\nredirect_to(a) and return\nx or raise 'y'\na && return",
+        "->(a) do end\n-> { }\n->a{ }\nfoo -> { x }, 1\nfoo a, ->(b) { c }",
+        "puts \"a\" \\\n  \"b\"\n?a\n?\\n\nx == ?a",
+        "alias_method :a, :b\nalias a= b=\nalias [] get\nundef a, []",
+        "if a then b end\nif (a) b end".split("\nif (a)").next().unwrap(),
+        "unless a\nelse\nend\nuntil a; end\nloop { break }\nfor i in 0...n; end",
+        "a.class::B\nself.class.name\nfoo.then { }\nfoo.end\n{if: 1, class: 2}",
+        "private def a\nend\nprivate attr_reader :x\nmemoize def b = 1",
+        "assert_equal [1], a\nassert_equal({ a: 1 }, b)\nfoo a => b, 'c' => 1\nfoo :a => 1",
+        "a !~ /b/\n!a\n!!a\n-a.b\n+1\n~a\na.!\na != b",
+        "printf(\"%d\\n\", 1)\n\"\\\"\"\n'\\\\'\n\"\\#{x}\"\n'#{x'",
+        "def a\n  yield(1, b: 2)\n  yield\n  yield [1]\n  super\n  super()\n  super a\nend",
+        "it 'x' do\n expect { a }.to change { b }.by(1)\n expect(a).to be > 1\n expect(a).to eq(b), 'c'\nend",
+        "x = y if z rescue w\nx += y rescue z\nx = a rescue b if c",
+        "while a = b.c and d\nend\nwhile (a) do end\nuntil x.y do z end",
+        "a = {}\na = { }\nfoo({})\nfoo { {} }\nfoo { |x| { a: x } }",
+        "foo(&)\nfoo(*)\nfoo(**)\nfoo(a, ...)".split("\nfoo(a").next().unwrap(),
+        "def x?(a) a end\ndef x!; end\nx? 1\nx! a, b\nx?(1)",
+        "a&.b\na &.b\na & b\na &b\na && b",
+        "a ? b : c ? d : e\na ? (b) : (c)\na ?\n  b :\n  c\na == 1 ? 'x' : 'y'\na ? b[:c] : d\na ? A : B",
+        "puts a.b c, d: e if f\nputs [a, b].max\nputs -x\nputs(-x)\nputs (1 + 2) * 3\nputs (1), 2",
+        "=begin\nx\n=end\na\n__END__\n)))",
+        "a.each do |b| b.c do |d| end end\na = b do end\na = b c do end",
+    ]);
+    reject(
+        t,
+        &[
+            "def",
+            "class foo; end",
+            "end",
+            "foo(",
+            "[1, 2",
+            "{a: 1",
+            "if x",
+            "def a; b",
+            "'abc",
+            "<<~A\nx\n",
+            "x = ",
+            "a + ",
+            "1 = 2",
+            "foo.",
+            "case x\nend",
+            "a b c d: )",
+            "foo { |x }",
+            "while x",
+            "a ? b",
+            "1 2",
+            "%w[a b",
+            "begin; rescue",
+            "@",
+            "x = 1 y",
+            "a && b c",
+            "[b 1]",
+            "foo 1, bar 2",
+            "::b",
+            "return a: 1",
+            "/a/q",
+            "def f(a:, b) end",
+            "-> a, { }",
+            "a += 1, 2",
+        ],
+    );
+}
+
+/// Cases where Ruby's reading depends on spacing or on which names are variables.
+#[test]
+fn ruby_ambiguities() {
+    let shape = |src: &str| {
+        let r = Source::from_str(src, lang(Language::Ruby)).parse();
+        assert!(r.diagnostics.is_empty(), "{src}: {:?}", r.diagnostics);
+        let last = r.program.root().list("body").last().unwrap();
+        format!("{:?}", last.kind())
+    };
+    for (src, want) in [
+        ("a -1", "MethodCall"),
+        ("a = 1; a -1", "BinaryCall"),
+        ("a [1]", "MethodCall"),
+        ("a = 1; a [1]", "Index"),
+        ("a = 1; a b", "MethodCall"),
+        ("a = 1; a { }", "MethodCall"),
+        ("/(?<a>.)/ =~ b; a /2", "BinaryCall"),
+        ("a, b = foo 1 rescue 2", "RescueModifier"),
+        ("a = foo 1 rescue 2", "Assignment"),
+        ("a..\nb", "Range"),
+        ("A::B 1", "MethodCall"),
+        ("!a.b", "UnaryCall"),
+    ] {
+        assert_eq!(shape(src), want, "{src}");
+    }
+}
+
+#[test]
+fn ruby_files() {
+    for (name, src) in [
+        ("app.rb", include_str!("ruby/app.rb")),
+        ("idioms.rb", include_str!("ruby/idioms.rb")),
+        ("spec.rb", include_str!("ruby/spec.rb")),
+        ("tricky.rb", include_str!("ruby/tricky.rb")),
+    ] {
+        let found = errors(lang(Language::Ruby), src);
+        assert!(found.is_empty(), "{name}: {}", found[0]);
+    }
+}
+
+#[test]
+fn go() {
+    let t = lang(Language::Go);
+    let file = |s: &&str| format!("package p\n{s}\n");
+    let body = |s: &&str| format!("package p\nfunc f() {{\n{s}\n}}\n");
+    let declarations = [
+        "import (\n\t\"a\"\n\t. \"b\"\n\t_ \"c\"; d \"d\")",
+        "const (\n\tA, B = iota, 1 << iota\n\tC, D\n)\nvar x, y int = 1, 2; var z = 3",
+        "type A = B; type C []int; type D [N]int; type E [N * 2]int; type F [...]int",
+        "type A[P any] int; type B[P, Q any, R ~int | string] int; type C[P *T,] int; type D[P *struct{}] int; type E[P interface{ ~int }] = []P",
+        "type S struct { a, b int; c [3]int `tag`; T; *U; p.V; W[int]; X[int, p.Y]; d []int; e func() }",
+        "type I interface { m(a int) (b string); n(); J; p.K; L[int]; ~int | ~[]byte; comparable }",
+        "func f(int, ...string) (int, error)\nfunc g(a, b int, c ...string) (d int) { return }\nfunc h[T any](x T) T { return x }",
+        "func (r *T[K, _]) m() {}\nfunc (T) n() {}\nvar f func(a, b.C, []d) <-chan int",
+        "var a = map[string][]int{\"a\": {1, 2}, \"b\": nil,}\nvar b = [...]struct{ x int }{{1}, 2: {x: 3}}\nvar c = &T{a: 1}\nvar d = []*T{{}}",
+        "var a = 0x1F + 0b1_0 + 0o17 + 017 + 1_000.5e-3 + .5 + 0x1.8p-1 + 3i + 08.5\nvar b = 'a' + '\\n' + '\\x41' + '\\u00e9' + '\\''\nvar c = `a\\\nb` + \"\\101\\\"\"",
+    ];
+    let statements = [
+        "if x := f(); x > 0 { } else if y { } else { }\nif (T{}) == x { }\nif f(T{1}) { }",
+        "for { }\nfor x { }\nfor i := 0; i < 1; i++ { }\nfor ;; { }\nfor range x { }\nfor i := range 10 { }\nfor k, v = range m { }",
+        "switch { case a: b; fallthrough; default: }\nswitch x := y; x { }\nswitch x := y.(type) { case int, []a, func(): }\nswitch a.(type) { }",
+        "select { case a <- b: case c, ok := <-d: case <-e: f(); default: }",
+        "a, b = b, a; a.b[c] += 1; a++; *p--; a <- <-b; a &^= b &^ c; _ = -a * +b",
+        "L: for { break L; continue }\ngoto L\nM:\n}\nfunc g() { N: ; ; ;",
+        "go f(); defer func() { }()\n{ }\nvar x int; type T int; const c = 1",
+        "a := <-chan int(b); c := (<-chan int)(d); e := []int(nil); f := func(int) { }; g := chan<- int(h); _ = (*T)(p)",
+        "f(a, b...); f(a,\n\tb,\n)\nf[int](x); f[int, string](x); _ = a[1:]; _ = a[:2:3]; _ = a[:]; _ = x.(p.T)",
+        "x := a.\n\tb().\n\tc()\ny := 1 +\n\t2 /* c */\nreturn",
+    ];
+    let valid: Vec<String> = declarations.iter().map(file).chain(statements.iter().map(body)).collect();
+    accept(t, &valid.iter().map(String::as_str).collect::<Vec<_>>());
+    let declarations = [
+        "x := 1",
+        "func f() int { return 1",
+        "type T struct { a }; b",
+        "import a",
+        "var",
+        "func f(a int, string) {}",
+        "func (T) m[P any]() {}",
+        "type T[P any,, Q any] int",
+        "var a = 08",
+        "var a = 1__0",
+        "var a = 'ab'",
+        "var a = \"\\q\"",
+        "var a = 0x",
+        "var a = []int{1\n}",
+        "func f()\n{ }",
+        "type T struct { (A) }",
+        "var x int\nimport \"a\"",
+        "/* a",
+    ];
+    let statements = [
+        "if x = 1 { }",
+        "if x { }\nelse { }",
+        "for i := 0; i < 1 { }",
+        "a b",
+        "a, b",
+        "go f",
+        "x = [1:2:]",
+        "f(a\n)",
+        "a[1::2]",
+        "switch { x() }",
+        "a ? b : c",
+        "x = a...",
+        "if T{} == x { }",
+        "select { case a: b c }",
+        "x.(type",
+        "a = = b",
+    ];
+    let invalid: Vec<String> = declarations.iter().map(file).chain(statements.iter().map(body)).collect();
+    reject(t, &invalid.iter().map(String::as_str).collect::<Vec<_>>());
+}

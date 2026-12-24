@@ -1,0 +1,93 @@
+//! The shape of trees, JSON output, comments and the module record.
+
+use polyparse::*;
+
+/// `(Kind child child)`, with literal text for leaves.
+fn sexp(n: Node) -> String {
+    let kids: Vec<_> = n.children().into_iter().map(sexp).collect();
+    if kids.is_empty() {
+        n.text().to_string()
+    } else {
+        format!("({:?} {})", n.kind(), kids.join(" "))
+    }
+}
+
+#[track_caller]
+fn check(l: Language, src: &str, want: &str) {
+    let r = Source::from_str(src, SourceType::new(l)).parse();
+    assert!(r.diagnostics.is_empty(), "{:?}", r.diagnostics);
+    assert_eq!(sexp(r.program.root()), want);
+}
+
+#[test]
+fn precedence() {
+    check(
+        Language::JavaScript,
+        "a + b * c ** d ** e",
+        "(Program (ExpressionStatement (BinaryExpression a (BinaryExpression b (BinaryExpression c (BinaryExpression d e))))))",
+    );
+    check(Language::Java, "class A { int x = a + b * c; }", "(CompilationUnit (ClassDeclaration (ClassBody (FieldDeclaration int (VariableDeclarator (BinaryExpression a (BinaryExpression b c)))))))");
+    check(Language::Ruby, "puts [1].map do |x| x end", "(Program (MethodCall (MethodCall (Array 1)) (Block (Parameters x) x)))");
+    check(Language::Ruby, "a = 1; a /2; b /2/", "(Program (Assignment a 1) (BinaryCall a 2) (MethodCall (RegularExpression 2)))");
+    check(
+        Language::Go,
+        "package p; var x = a + b*c<<1 == -d",
+        "(File p (GenDecl (ValueSpec x (BinaryExpr (BinaryExpr a (BinaryExpr (BinaryExpr b c) 1)) (UnaryExpr d)))))",
+    );
+    check(Language::Ruby, "not a == b && c", "(Program (Not (And (BinaryCall a b) c)))");
+}
+
+#[test]
+fn accessors() {
+    let r = Source::from_str("function add(a, b) { return a + b }", SourceType::new(Language::JavaScript)).parse();
+    let f = r.program.root().list("body").next().unwrap();
+    assert_eq!(f.kind(), Kind::FunctionDeclaration);
+    assert_eq!(f.child("id").unwrap().str("name"), Some("add"));
+    assert_eq!(f.list("params").count(), 2);
+    assert!(!f.flag("async"));
+    assert_eq!(f.descendants().filter(|n| n.kind() == Kind::Identifier).count(), 5);
+}
+
+#[test]
+fn json_offsets_can_be_utf16() {
+    let src = "'é😀'; x";
+    let r = Source::from_str(src, SourceType::new(Language::JavaScript)).parse();
+    let json = |utf16| r.program.to_json(JsonOptions { utf16, ..Default::default() });
+    assert!(json(false).contains(&format!("\"end\":{}", src.len())), "{}", json(false));
+    assert!(json(true).contains(&format!("\"end\":{}", src.encode_utf16().count())));
+}
+
+#[test]
+fn comments_are_collected_once() {
+    let cases = [
+        (Language::JavaScript, "/*a*/ (/*b*/ x /*c*/) => y // d", 4),
+        (Language::Python, "# a\nx = 1 # b\n", 2),
+        (Language::Java, "/** a */ class A { /* b */ } // c", 3),
+        (Language::Rust, "// a\nfn f() { /* b /* c */ */ }", 2),
+        (Language::Go, "// a\npackage p /* b */\nvar x = 1 // c\n", 3),
+        (Language::Ruby, "# a\n*b, c = d # e\n=begin\nf\n=end\n", 3),
+    ];
+    for (l, src, n) in cases {
+        let r = Source::from_str(src, SourceType::new(l)).parse();
+        assert_eq!((r.comments.len(), r.diagnostics.len()), (n, 0), "{src}");
+    }
+}
+
+#[test]
+fn module_record() {
+    let src = "import a, { b as c } from 'm'; export { c as d }; export * from 'n'; import('o'); import.meta.url";
+    let r = Source::from_str(src, SourceType::new(Language::JavaScript)).parse();
+    let debug = format!("{:?}", r.module_record);
+    for part in ["\"m\"", "\"n\"", "\"c\"", "\"d\""] {
+        assert!(debug.contains(part), "{part} missing from {debug}");
+    }
+}
+
+#[test]
+fn file_names() {
+    let lang = |p: &str| SourceType::from_path(p).map(|t| t.language());
+    assert_eq!(lang("a/b.tsx"), Some(Language::TypeScript));
+    assert_eq!(lang("Gemfile"), Some(Language::Ruby));
+    assert_eq!(lang("x.pyi"), Some(Language::Python));
+    assert_eq!(lang("README.md"), None);
+}

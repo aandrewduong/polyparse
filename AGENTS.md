@@ -1,0 +1,76 @@
+# Notes for coding agents
+
+polyparse is one crate with no dependencies. Keep it that way: no crates, no `unsafe`, no parser generators.
+
+## Layout
+
+| Path | Contents |
+| --- | --- |
+| `src/lib.rs` | Public API, `SourceType`, and the retry of deeply nested code on a larger stack |
+| `src/ast.rs` | The tree: flat vectors of nodes, 12-byte properties and lists |
+| `src/common.rs` | Shared lexer state, the `node!` macro and token helpers |
+| `src/js/`, `src/python.rs`, `src/java.rs`, `src/rust.rs`, `src/ruby.rs`, `src/go.rs` | One recursive-descent parser each |
+| `src/kind.rs` | Generated node kinds and field names. Never edit it by hand. |
+| `src/main.rs` | The command line tool |
+| `examples/dump.rs` | Prints trees as JSON for the comparison scripts |
+| `tools/` | The generator for `kind.rs` and the comparison scripts |
+
+## Build and test
+
+```sh
+node tools/gen_kinds.js    # after using a new node kind or field name
+cargo fmt
+cargo clippy --all-targets
+cargo test
+```
+
+Run the generator before `cargo fmt`. A missing field name fails the build with a message that says so.
+The example in `README.md` runs as a doctest.
+
+After changing a parser, also search for inputs that crash it, with any number as the seed:
+
+```sh
+POLYPARSE_FUZZ=1 cargo test --test robust mutated
+```
+
+## Correctness
+
+The language's own parser decides what is right, not intuition. Reproduce a bug with the matching script first, and run
+the script again after the fix. Each one explains its usage at the top and needs `cargo build --release --examples`.
+
+| Language | Script | Needs |
+| --- | --- | --- |
+| JavaScript | `tools/compare_acorn.js` | `node --expose-internals` |
+| TypeScript | `tools/compare_ts.js` | The `typescript` package |
+| Python | `tools/compare_cpython.py` | CPython 3.12 |
+| Java | `tools/compare_javac.js` | JDK 21 |
+| Rust | `tools/compare_rustc.js` | rustc |
+| Ruby | `tools/compare_prism.mjs` | The `@ruby/prism` package |
+| Go | `tools/compare_go/main.go` | Go 1.24 |
+
+- Run them on real code as well as snippets. Ruby's library exposed gaps that thousands of made-up snippets missed.
+- A script may smooth over a naming difference between the two trees. It must not hide a difference in structure.
+- Add a case to `tests/syntax.rs` for code to accept or reject, or `tests/tree.rs` for the shape of a tree.
+- When adding a language, add a sample to `tests/robust.rs`, which feeds every sample to every parser.
+
+## Writing parser code
+
+- Lexing is on demand: `c.tok` is the current token and `c.pos` is just after it. Parsers re-read a token when its
+  meaning depends on context, such as a regular expression or a template.
+- `node!` ends a node at the last token consumed, so build it before consuming a separator.
+- Wrap every recursive rule in `nest`, or deeply nested input overflows the stack.
+- Undo speculation with `mark` and `reset`. If nested code can trigger the same guess again, remember failed positions,
+  or parsing takes exponential time.
+- Input is untrusted. Never slice a string at an offset that may split a character, and never panic.
+- `type`, `start` and `end` are reserved field names.
+
+## Performance
+
+Measure release builds, before and after, on several languages, and report peak memory as well as speed. Changes to
+`src/ast.rs` and `src/common.rs` affect every language. For a change that should not alter the trees, compare the output
+of `examples/dump.rs` from before and after: it should be identical.
+
+## Benchmark claims
+
+`benchmark.png` and the figures in `README.md` were measured by hand. Do not change them without measuring again, and
+keep the notes on what each native parser's figure includes.
