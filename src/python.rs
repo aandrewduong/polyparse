@@ -1,6 +1,6 @@
-//! Python 3.12. Node and field names follow CPython's `ast` module.
+//! Python 3.15. Node and field names follow CPython's `ast` module.
 
-use crate::ast::{IntoRaw, NodeId, Raw};
+use crate::ast::{IntoRaw, NodeId, Opt, Raw};
 use crate::common::*;
 use crate::kind::Kind as K;
 use crate::{Diagnostic, Span};
@@ -83,7 +83,7 @@ fn string_start(b: &[u8]) -> Option<usize> {
     for i in 0..n {
         p[i] = b[i] | 32;
     }
-    matches!(&p[..n], b"" | b"r" | b"u" | b"b" | b"f" | b"br" | b"rb" | b"fr" | b"rf").then_some(n)
+    matches!(&p[..n], b"" | b"r" | b"u" | b"b" | b"f" | b"br" | b"rb" | b"fr" | b"rf" | b"t" | b"tr" | b"rt").then_some(n)
 }
 
 // ---- lexer ---------------------------------------------------------------
@@ -281,7 +281,7 @@ impl<'a> Py<'a> {
         let triple = self.c.byte(prefix + 1) == q && self.c.byte(prefix + 2) == q;
         let n = if triple { 3 } else { 1 };
         self.c.pos += prefix + n;
-        if self.c.src[s..s + prefix].contains(['f', 'F']) {
+        if self.c.src[s..s + prefix].contains(['f', 'F', 't', 'T']) {
             return self.token(Tk::Template, s);
         }
         loop {
@@ -387,6 +387,8 @@ struct Pieces {
     values: Vec<NodeId>,
     text: String,
     start: Option<u32>,
+    /// Building a template string (`t""`).
+    template: bool,
 }
 
 impl<'a> Py<'a> {
@@ -699,7 +701,20 @@ impl<'a> Py<'a> {
             let mut ty = None;
             let mut name = None;
             if !self.at(":") {
-                ty = Some(self.expr()?);
+                let ts = self.start();
+                let first = self.expr()?;
+                ty = Some(first);
+                if self.at(",") {
+                    // Since 3.14, several types need no parentheses unless `as` follows.
+                    let mut elts = vec![first];
+                    while self.eat(",") && !self.at(":") {
+                        elts.push(self.expr()?);
+                    }
+                    if self.at("as") {
+                        return self.fail("Several exception types need parentheses before `as`");
+                    }
+                    ty = Some(node!(self, Tuple, ts, { elts: elts, ctx: "Load" }));
+                }
                 if self.eat("as") {
                     name = Some(self.name_span()?);
                 }
@@ -916,21 +931,14 @@ impl<'a> Py<'a> {
                     let msg = if self.eat(",") { Some(self.expr()?) } else { None };
                     return Ok(node!(self, Assert, s, { test: test, msg: msg }));
                 }
-                "import" => {
+                "import" => return self.import(false),
+                "from" => return self.import_from(false),
+                "lazy" if matches!(self.look(), ("import" | "from", Tk::Word)) => {
                     self.bump();
-                    let mut names = Vec::new();
-                    loop {
-                        let a = self.start();
-                        let name = self.dotted()?;
-                        let asname = if self.eat("as") { Some(self.name_span()?) } else { None };
-                        names.push(node!(self, alias, a, { name: name, asname: asname }));
-                        if !self.eat(",") {
-                            break;
-                        }
-                    }
-                    return Ok(node!(self, Import, s, { names: names }));
+                    let n = if self.at("import") { self.import(true)? } else { self.import_from(true)? };
+                    self.c.ast.set_span(n, Span::new(s, self.c.prev_end));
+                    return Ok(n);
                 }
-                "from" => return self.import_from(),
                 "type"
                     if {
                         let (t, k) = self.look();
@@ -952,7 +960,23 @@ impl<'a> Py<'a> {
         self.expression_statement()
     }
 
-    fn import_from(&mut self) -> R<NodeId> {
+    fn import(&mut self, lazy: bool) -> R<NodeId> {
+        let s = self.start();
+        self.bump();
+        let mut names = Vec::new();
+        loop {
+            let a = self.start();
+            let name = self.dotted()?;
+            let asname = if self.eat("as") { Some(self.name_span()?) } else { None };
+            names.push(node!(self, alias, a, { name: name, asname: asname }));
+            if !self.eat(",") {
+                break;
+            }
+        }
+        Ok(node!(self, Import, s, { names: names, is_lazy: Opt(lazy) }))
+    }
+
+    fn import_from(&mut self, lazy: bool) -> R<NodeId> {
         let s = self.start();
         self.bump();
         let mut level = 0;
@@ -982,7 +1006,7 @@ impl<'a> Py<'a> {
                 self.expect(")")?;
             }
         }
-        Ok(node!(self, ImportFrom, s, { module: module, names: names, level: level as f64 }))
+        Ok(node!(self, ImportFrom, s, { module: module, names: names, level: level as f64, is_lazy: Opt(lazy) }))
     }
 
     fn expression_statement(&mut self) -> R<NodeId> {
@@ -1520,7 +1544,14 @@ impl<'a> Py<'a> {
                     return self.fail("Iterable unpacking cannot follow keyword unpacking");
                 }
                 let v = self.expr()?;
-                args.push(node!(self, Starred, s, { value: v, ctx: "Load" }));
+                let e = node!(self, Starred, s, { value: v, ctx: "Load" });
+                if args.is_empty() && keywords.is_empty() && self.at_any(&["for", "async"]) {
+                    let g = self.comprehensions()?;
+                    self.expect(")")?;
+                    args.push(node!(self, GeneratorExp, open, { elt: e, generators: g }));
+                    return Ok((args, keywords));
+                }
+                args.push(e);
             } else if self.is_name() && self.look().0 == "=" {
                 let name = self.name_span()?;
                 self.bump();
@@ -1711,8 +1742,14 @@ impl<'a> Py<'a> {
         }
         while !self.at("}") {
             if self.eat("**") {
+                let map = self.bit_or()?;
+                if values.is_empty() && self.at_any(&["for", "async"]) {
+                    let g = self.comprehensions()?;
+                    self.expect("}")?;
+                    return Ok(node!(self, DictComp, s, { key: map, value: None::<NodeId>, generators: g }));
+                }
                 keys.push(None);
-                values.push(self.bit_or()?);
+                values.push(map);
             } else {
                 keys.push(Some(self.expr()?));
                 self.expect(":")?;
@@ -1732,7 +1769,7 @@ impl<'a> Py<'a> {
     fn strings(&mut self) -> R<NodeId> {
         let s = self.start();
         let mut p = Pieces::default();
-        let (mut formatted, mut bytes) = (false, None);
+        let (mut formatted, mut bytes, mut template) = (false, None, None);
         while matches!(self.c.tok.kind, Tk::Str | Tk::Template) {
             let text = self.text();
             let q = text.find(['"', '\'']).unwrap();
@@ -1743,6 +1780,12 @@ impl<'a> Py<'a> {
                 return self.fail("Cannot mix bytes and text literals");
             }
             bytes = Some(is_bytes);
+            let is_template = prefix.contains('t');
+            if template.is_some_and(|t| t != is_template) {
+                return self.fail("Cannot mix template strings with other strings");
+            }
+            template = Some(is_template);
+            p.template = is_template;
             let n = if text[q + 1..].starts_with(&text[q..q + 1].repeat(2)) && text.len() >= q + if self.is(Tk::Str) { 6 } else { 3 } {
                 3
             } else {
@@ -1771,6 +1814,9 @@ impl<'a> Py<'a> {
         }
         let end = self.c.prev_end;
         self.flush(&mut p, end);
+        if p.template {
+            return Ok(node!(self, TemplateStr, s, { values: p.values }));
+        }
         Ok(node!(self, JoinedStr, s, { values: p.values }))
     }
 
@@ -1874,6 +1920,7 @@ impl<'a> Py<'a> {
         self.parens += 1;
         self.c.tok = self.lex();
         let value = self.star_or_yield()?;
+        let source = Span::new(s + 1, self.start());
         let mut conversion = -1.0;
         if self.at("=") {
             self.bump();
@@ -1910,6 +1957,11 @@ impl<'a> Py<'a> {
         }
         self.parens = parens;
         self.c.prev_end = self.c.pos as u32;
+        if p.template {
+            let i = node!(self, Interpolation, s, { value: value, str: source, conversion: conversion, format_spec: spec });
+            p.values.push(i);
+            return Ok(());
+        }
         let f = node!(self, FormattedValue, s, { value: value, conversion: conversion, format_spec: spec });
         p.values.push(f);
         Ok(())

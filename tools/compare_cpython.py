@@ -42,7 +42,7 @@ def diff(a, b, lines, path, in_fstring=False):
                 return f"{path}: {v!r:.80} vs {b['value']!r:.80}"
             if kind in ("int", "float") and v < 1e300 and float(v) != (float(b["value"]) if b["value"] is not None else float("inf")):
                 return f"{path}: {v} vs {b['value']}"
-        # CPython 3.12 positions inside f-strings are approximate, so skip those.
+        # CPython's positions inside f-strings are approximate, so skip those.
         if hasattr(a, "lineno") and not in_fstring:
             start = lines[a.lineno - 1] + a.col_offset
             end = lines[a.end_lineno - 1] + a.end_col_offset
@@ -55,6 +55,8 @@ def diff(a, b, lines, path, in_fstring=False):
             # `type` is taken by the node type in JSON.
             key = "exc_type" if f == "type" else f
             value = getattr(a, f, None)
+            if f == "is_lazy":
+                value, b = bool(value), {**b, key: b.get(key, False)}
             if isinstance(a, ast.JoinedStr):  # 3.12.0 adds stray empty constants
                 value = [v for v in value if not (isinstance(v, ast.Constant) and v.value == "")]
             d = diff(value, b.get(key), lines, f"{path}.{f}", inner)

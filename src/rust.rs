@@ -110,6 +110,10 @@ fn binary_precedence(t: &str) -> Option<u8> {
 #[derive(Default)]
 struct FnQualifiers {
     default: bool,
+    /// Unstable, like `restriction`, but used by the standard library.
+    is_final: bool,
+    /// `impl(crate) trait` limits where a trait can be implemented.
+    restriction: Option<NodeId>,
     is_const: bool,
     is_async: bool,
     is_unsafe: bool,
@@ -447,7 +451,7 @@ impl<'a> Rs<'a> {
             self.bump();
             self.bump();
         }
-        let path = self.path(false)?;
+        let path = self.simple_path()?;
         let mut tokens = None;
         if self.at_any(&["(", "[", "{"]) {
             tokens = Some(self.token_tree()?.0);
@@ -476,7 +480,7 @@ impl<'a> Rs<'a> {
             let simple = matches!(n, "crate" | "self" | "super") && self.peek().0 == ")";
             if simple || n == "in" {
                 self.eat("in");
-                scope = Some(self.path(false)?);
+                scope = Some(self.simple_path()?);
                 self.expect(")")?;
             } else {
                 // A tuple field such as `pub (A, B)`.
@@ -494,6 +498,26 @@ impl<'a> Rs<'a> {
     /// A path. In expressions generic arguments need `::`.
     fn path(&mut self, expr: bool) -> R<NodeId> {
         self.nest(|p| p.path_inner(expr))
+    }
+
+    /// A path without generic arguments, so that parentheses after it are left alone: `cfg(x)`.
+    fn simple_path(&mut self) -> R<NodeId> {
+        let s = self.start();
+        let leading = self.eat("::");
+        let mut segments = Vec::new();
+        loop {
+            let ss = self.start();
+            let t = self.c.tok;
+            if self.at_any(&["self", "Self", "super", "crate"]) {
+                self.bump();
+            } else {
+                self.name()?;
+            }
+            segments.push(node!(self, PathSegment, ss, { name: Span::new(t.start, t.end) }));
+            if !self.eat("::") {
+                return Ok(node!(self, Path, s, { leadingColon: Opt(leading), segments: segments }));
+            }
+        }
     }
 
     fn path_inner(&mut self, expr: bool) -> R<NodeId> {
@@ -985,7 +1009,7 @@ impl<'a> Rs<'a> {
             "unsafe" => self.peek().0 != "{",
             "async" => matches!(self.peek().0, "fn" | "unsafe" | "extern"),
             "extern" => true,
-            "union" | "auto" | "safe" | "default" | "macro" | "macro_rules" => {
+            "union" | "auto" | "safe" | "default" | "final" | "macro" | "macro_rules" => {
                 let w = self.text();
                 let (n, t) = self.peek();
                 match w {
@@ -993,6 +1017,7 @@ impl<'a> Rs<'a> {
                     "auto" => n == "trait",
                     "safe" => matches!(n, "fn" | "extern" | "static"),
                     "default" => matches!(n, "fn" | "impl" | "type" | "const" | "async" | "unsafe" | "extern"),
+                    "final" => matches!(n, "fn" | "const" | "async" | "unsafe" | "extern"),
                     "macro" => matches!(t.kind, Tk::Word | Tk::Special),
                     _ => n == "!",
                 }
@@ -1042,6 +1067,15 @@ impl<'a> Rs<'a> {
         if self.at("default") && self.peek().0 != "!" && self.peek().0 != "::" {
             self.bump();
             q.default = true;
+        } else if self.at("final") && matches!(self.peek().0, "fn" | "const" | "async" | "unsafe" | "extern") {
+            self.bump();
+            q.is_final = true;
+        } else if self.at("impl") && self.peek().0 == "(" {
+            let m = self.c.mark();
+            match self.impl_restriction() {
+                Ok(path) if self.at_any(&["trait", "unsafe", "const", "auto"]) => q.restriction = Some(path),
+                _ => self.c.reset(m),
+            }
         }
         match self.text() {
             "mod" => return self.item_mod(s, attrs, vis, false),
@@ -1098,7 +1132,7 @@ impl<'a> Rs<'a> {
                 let wh = self.where_clause()?;
                 self.expect(";")?;
                 return Ok(node!(self, ItemConst, s, {
-                    attrs: attrs, vis: vis, default: Opt(q.default), name: name, generics: Opt(generics), ty: Opt(ty), value: value, whereClause: Opt(wh) }));
+                    attrs: attrs, vis: vis, default: Opt(q.default), final: Opt(q.is_final), name: name, generics: Opt(generics), ty: Opt(ty), value: value, whereClause: Opt(wh) }));
             }
             _ => {}
         }
@@ -1128,6 +1162,15 @@ impl<'a> Rs<'a> {
             q.abi = Some(abi);
         }
         self.item_fn(s, attrs, vis, q)
+    }
+
+    fn impl_restriction(&mut self) -> R<NodeId> {
+        self.expect("impl")?;
+        self.expect("(")?;
+        self.eat("in");
+        let path = self.simple_path()?;
+        self.expect(")")?;
+        Ok(path)
     }
 
     fn item_mod(&mut self, s: u32, attrs: Vec<NodeId>, vis: Option<NodeId>, is_unsafe: bool) -> R<NodeId> {
@@ -1305,7 +1348,7 @@ impl<'a> Rs<'a> {
         let items = self.items(false);
         self.expect("}")?;
         Ok(node!(self, ItemTrait, s, {
-            attrs: attrs, vis: vis, const: Opt(q.is_const), unsafe: q.is_unsafe, auto: Opt(auto), name: name, generics: generics,
+            attrs: attrs, vis: vis, restriction: Opt(q.restriction), const: Opt(q.is_const), unsafe: q.is_unsafe, auto: Opt(auto), name: name, generics: generics,
             supertraits: supers, whereClause: Opt(wh), items: items }))
     }
 
@@ -1363,7 +1406,7 @@ impl<'a> Rs<'a> {
             Some(self.block_rest(bs)?)
         };
         Ok(node!(self, ItemFn, s, {
-            attrs: attrs, vis: vis, default: Opt(q.default), const: q.is_const, async: q.is_async, unsafe: q.is_unsafe,
+            attrs: attrs, vis: vis, default: Opt(q.default), final: Opt(q.is_final), const: q.is_const, async: q.is_async, unsafe: q.is_unsafe,
             safe: Opt(q.safe), abi: q.abi, name: name, generics: generics, inputs: inputs, output: output, whereClause: Opt(wh), body: body }))
     }
 
@@ -1628,13 +1671,19 @@ impl<'a> Rs<'a> {
     fn statement(&mut self) -> R<NodeId> {
         let s = self.start();
         let mut attrs = self.attrs()?;
+        let extended = self.at("super") && self.peek().0 == "let";
+        if extended {
+            self.bump();
+        }
         if self.eat("let") {
             let pat = self.pattern()?;
             let ty = if self.eat(":") { Some(self.ty()?) } else { None };
             let init = if self.eat("=") { Some(self.expr()?) } else { None };
             let diverge = if init.is_some() && self.eat("else") { Some(self.block()?) } else { None };
             self.expect(";")?;
-            return Ok(node!(self, Local, s, { attrs: Opt(attrs), pat: pat, ty: ty, init: init, else: Opt(diverge) }));
+            return Ok(
+                node!(self, Local, s, { attrs: Opt(attrs), super: Opt(extended), pat: pat, ty: ty, init: init, else: Opt(diverge) }),
+            );
         }
         if self.at_item() {
             return match self.item(s, attrs)? {

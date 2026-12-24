@@ -249,6 +249,7 @@ func main() {
 		}
 	}
 	cmd := exec.Command(flag.Arg(0))
+	cmd.Stderr = os.Stderr
 	cmd.Stdin = strings.NewReader(strings.Join(files, "\n"))
 	out, err := cmd.StdoutPipe()
 	if err == nil {
@@ -269,6 +270,7 @@ func main() {
 			}
 		}
 	}
+	seen := 0
 	lines := bufio.NewReaderSize(out, 1<<20)
 	for {
 		line, err := lines.ReadBytes('\n')
@@ -283,7 +285,11 @@ func main() {
 		if err := json.Unmarshal(line, &o); err != nil {
 			panic(err)
 		}
-		src, _ := os.ReadFile(o.Path)
+		seen++
+		src, err := os.ReadFile(o.Path)
+		if err != nil {
+			panic(err)
+		}
 		if !utf8.Valid(src) {
 			continue
 		}
@@ -302,6 +308,9 @@ func main() {
 				stats["same"]++
 			}
 		}
+	}
+	if seen != len(files) {
+		fmt.Println("NOT COMPARED:", len(files)-seen, "files")
 	}
 	fmt.Println(len(files), "files", stats, nodes, "nodes")
 }

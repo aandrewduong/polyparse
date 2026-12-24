@@ -1,4 +1,4 @@
-//! Java 21, plus unnamed variables, module imports and compact source files.
+//! Java 27.
 
 use crate::ast::{NodeId, Opt, Raw};
 use crate::common::*;

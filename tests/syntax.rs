@@ -124,6 +124,10 @@ fn python() {
             "async def f():\n  async with a as b, c: pass\n  async for x in y: await z\n  return [i async for i in j if k]\n",
             "with (open(a) as b, open(c) as d,): pass\n",
             "try: pass\nexcept* (A, B) as e: pass\nelse: x\nfinally: y\n",
+            "lazy import a.b as c, d\nlazy from . import (e, f)\nlazy = 1; lazy(2); lazy.x\n",
+            "t'a{b!r:>{c}}' rt\"{ d }{e=}\"\n",
+            "try: pass\nexcept A, B: pass\ntry: pass\nexcept* C, D: pass\n",
+            "[*a for a in b]; {*a for a in b}; {**a for a in b}; (*a for a in b); f(*a for a in b)\n",
             "class A[T: int, *U, **V](B, metaclass=C): x: int = 1\ntype X[T] = list[T]\n",
             "lambda *a, b=1, **c: (yield)\n",
             "if (n := len(a)) > 1: a[1:2, ::3, ...] = b,\nelif c: pass\nelse: d\n",
@@ -191,6 +195,8 @@ fn java() {
 fn rust() {
     let t = lang(Language::Rust);
     accept(t, &[
+        "#![a(b = \"c\")] #[cfg(all(feature = \"x\", not(test)))] #[derive(A, B::C,)] #[doc = \"d\"] #[a::b{c}] #[unsafe(no_mangle)] fn f() {}",
+        "pub impl(crate) trait A { final fn f() {} } impl(in a::b) unsafe trait C {} impl (A) for B {} fn g() { super let x = 1; }",
         "#![a] use a::{self, b::*, c as _}; pub(in x::y) mod m { } extern crate z;",
         "fn f<'a, T: 'a + ?Sized + for<'b> Fn(&'b u8) -> R, const N: usize>(x: &'a mut T, (a, ..): (u8, u8)) -> impl Tr + 'a where T: X<Y = Z> { }",
         "struct A; struct B(pub u8, C); struct D<T> where T: E { #[f] g: T } enum E { A, B(u8), C { x: u8 } = 3 } union U { a: u8 }",
@@ -368,7 +374,7 @@ fn go() {
         "type S struct { a, b int; c [3]int `tag`; T; *U; p.V; W[int]; X[int, p.Y]; d []int; e func() }",
         "type I interface { m(a int) (b string); n(); J; p.K; L[int]; ~int | ~[]byte; comparable }",
         "func f(int, ...string) (int, error)\nfunc g(a, b int, c ...string) (d int) { return }\nfunc h[T any](x T) T { return x }",
-        "func (r *T[K, _]) m() {}\nfunc (T) n() {}\nvar f func(a, b.C, []d) <-chan int",
+        "func (r *T[K, _]) m() {}\nfunc (T) n() {}\nfunc (T) o[P any](p P) {}\nvar f func(a, b.C, []d) <-chan int",
         "var a = map[string][]int{\"a\": {1, 2}, \"b\": nil,}\nvar b = [...]struct{ x int }{{1}, 2: {x: 3}}\nvar c = &T{a: 1}\nvar d = []*T{{}}",
         "var a = 0x1F + 0b1_0 + 0o17 + 017 + 1_000.5e-3 + .5 + 0x1.8p-1 + 3i + 08.5\nvar b = 'a' + '\\n' + '\\x41' + '\\u00e9' + '\\''\nvar c = `a\\\nb` + \"\\101\\\"\"",
     ];
@@ -393,7 +399,7 @@ fn go() {
         "import a",
         "var",
         "func f(a int, string) {}",
-        "func (T) m[P any]() {}",
+        "func f(a ...int, b int) {}",
         "type T[P any,, Q any] int",
         "var a = 08",
         "var a = 1__0",

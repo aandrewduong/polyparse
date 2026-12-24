@@ -37,6 +37,16 @@ fn precedence() {
     check(Language::Ruby, "not a == b && c", "(Program (Not (And (BinaryCall a b) c)))");
 }
 
+/// Attribute arguments are tokens, not the generic arguments of a path.
+#[test]
+fn rust_attributes() {
+    let r = Source::from_str("#[cfg(feature = \"x\")] fn f() {}", SourceType::new(Language::Rust)).parse();
+    assert!(r.diagnostics.is_empty());
+    let attr = r.program.root().descendants().find(|n| n.kind() == Kind::Attribute).unwrap();
+    assert_eq!(attr.child("path").unwrap().text(), "cfg");
+    assert_eq!(attr.str("tokens"), Some("feature = \"x\""));
+}
+
 #[test]
 fn accessors() {
     let r = Source::from_str("function add(a, b) { return a + b }", SourceType::new(Language::JavaScript)).parse();

@@ -1,4 +1,4 @@
-//! Go 1.24. The tree mirrors `go/ast`, with `Type` fields named `typ`.
+//! Go 1.27. The tree mirrors `go/ast`, with `Type` fields named `typ`.
 
 use crate::ast::{NodeId, Opt, Raw};
 use crate::common::*;
@@ -577,14 +577,7 @@ impl<'a> Go<'a> {
         self.bump();
         let recv = if self.at("(") { Some(self.params()?) } else { None };
         let name = self.ident()?;
-        let type_params = if self.at("[") {
-            if recv.is_some() {
-                return self.fail("Methods cannot have type parameters");
-            }
-            Some(self.type_params()?)
-        } else {
-            None
-        };
+        let type_params = if self.at("[") { Some(self.type_params()?) } else { None };
         let params = self.params()?;
         let results = self.results()?;
         let typ = node!(self, FuncType, s, { typeParams: Opt(type_params), params: params, results: results });
@@ -607,6 +600,12 @@ impl<'a> Go<'a> {
         self.expect("(")?;
         let list = self.deeper(|p| p.param_list(")"))?;
         self.close(")")?;
+        for (i, f) in list.iter().enumerate() {
+            let variadic = self.c.ast.raw_node(*f, "typ").is_some_and(|t| self.kind(t) == K::Ellipsis);
+            if variadic && (i + 1 < list.len() || self.c.ast.raw_list(*f, "names").len() > 1) {
+                return self.error_at(*f, "Only the last parameter can use `...`");
+            }
+        }
         Ok(node!(self, FieldList, s, { list: list }))
     }
 
@@ -1026,6 +1025,9 @@ impl<'a> Go<'a> {
                 "break" | "continue" | "goto" | "fallthrough" => {
                     let t = self.bump();
                     let label = if self.is_name() && self.c.slice(t.start, t.end) != "fallthrough" { Some(self.ident()?) } else { None };
+                    if label.is_none() && self.c.slice(t.start, t.end) == "goto" {
+                        return self.fail(format!("Expected a label but found {}", self.found()));
+                    }
                     return Ok(node!(self, BranchStmt, s, { tok: Span::new(t.start, t.end), label: label }));
                 }
                 "go" | "defer" => {

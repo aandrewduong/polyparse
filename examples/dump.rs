@@ -11,7 +11,14 @@ fn main() {
     let mut out = std::io::BufWriter::new(out.lock());
     for path in std::io::stdin().lock().lines().map_while(Result::ok) {
         let Some(ty) = SourceType::from_path(&path) else { continue };
-        let Ok(text) = std::fs::read_to_string(&path) else { continue };
+        let text = match std::fs::read_to_string(&path) {
+            Ok(t) => t,
+            Err(e) => {
+                // Never skip a file silently: the comparison would look complete.
+                eprintln!("skipped {path}: {e}");
+                continue;
+            }
+        };
         let ret = Source::from_str(&text, if script { ty.with_module(false) } else { ty }).parse();
         let errors: Vec<_> = ret.diagnostics.iter().take(3).map(|d| quote(&d.render("", &text))).collect();
         let json = ret.program.to_json(JsonOptions { pretty: false, utf16 });

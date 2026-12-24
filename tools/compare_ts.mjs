@@ -1,9 +1,14 @@
 // Compares polyparse with the TypeScript compiler: which files are accepted,
 // and the kind and position of every node both trees represent alike.
-// Usage: NODE_PATH=$(npm root -g) node tools/compare_ts.js <dir> [max files]
-const fs = require('fs'), path = require('path'), { spawnSync } = require('child_process');
-const ts = require('typescript');
-const [dir, max = '1500'] = process.argv.slice(2);
+// Usage: node tools/compare_ts.mjs <typescript 7.1 package folder> <tsc program> <dir> [max files]
+import fs from 'node:fs';
+import path from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+const [pkg, tsc, dir, max = '1500'] = process.argv.slice(2);
+const load = (p) => import(pathToFileURL(path.resolve(pkg, 'dist', p)).href);
+const { API } = await load('api/sync/api.js'), { SyntaxKind } = await load('ast/index.js'), { skipTrivia } = await load('ast/scanner.js');
+const api = new API({ tsserverPath: tsc, cwd: path.resolve(dir) });
 let files = [];
 (function walk(d) {
   for (const e of fs.readdirSync(d, { withFileTypes: true })) {
@@ -25,13 +30,16 @@ const same = {
   TypeQuery: 'TSTypeQuery', ImportType: 'TSImportType', AsExpression: 'TSAsExpression', NonNullExpression: 'TSNonNullExpression',
   SatisfiesExpression: 'TSSatisfiesExpression', PropertySignature: 'TSPropertySignature', MethodSignature: 'TSMethodSignature',
   TypeParameter: 'TSTypeParameter', TypePredicate: 'TSTypePredicate',
-  // Reverse enum lookups yield these aliases.
-  FirstTypeNode: 'TSTypePredicate', LastTypeNode: 'TSImportType', AwaitExpression: 'AwaitExpression',
+  AwaitExpression: 'AwaitExpression',
   IfStatement: 'IfStatement', ReturnStatement: 'ReturnStatement', ObjectLiteralExpression: 'Object', ArrayLiteralExpression: 'Array',
   EnumMember: 'TSEnumMember', CallExpression: 'CallExpression', PropertyAccessExpression: 'MemberExpression', JsxElement: 'JSXElement',
 };
-const names = new Set(Object.values(same));
-const bin = path.join(__dirname, '..', 'target/release/examples/dump');
+const names = new Set(Object.values(same)), kinds = new Map();
+for (const [k, v] of Object.entries(same)) {
+  if (SyntaxKind[k] === undefined) throw new Error('no such kind: ' + k);
+  kinds.set(SyntaxKind[k], v);
+}
+const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'target/release/examples/dump');
 const stats = { same: 0, bothReject: 0, weReject: 0, weAccept: 0, differ: 0, nodes: 0 };
 let shown = 0;
 const show = (m) => shown++ < 25 && console.log(m);
@@ -39,6 +47,10 @@ for (let i = 0; i < files.length; i += 100) {
   const batch = files.slice(i, i + 100);
   const r = spawnSync(bin, ['--utf16'], { input: batch.join('\n'), maxBuffer: 2 ** 31 });
   if (r.status !== 0) throw new Error('dump failed: ' + r.stderr);
+  const snapshot = api.createSnapshot({ createPrograms: [{ rootFiles: batch, compilerOptions: { noLib: true, noResolve: true, noCheck: true, allowJs: true, jsx: 1, types: [] } }] });
+  const program = snapshot.getProjects()[0].program;
+  const errors = new Map();
+  for (const d of program.getSyntacticDiagnostics()) if (!errors.has(path.resolve(d.fileName))) errors.set(path.resolve(d.fileName), d);
   let from = 0;
   while (from < r.stdout.length) {
     const to = r.stdout.indexOf(10, from);
@@ -46,23 +58,24 @@ for (let i = 0; i < files.length; i += 100) {
     from = to + 1;
     const text = fs.readFileSync(o.path, 'utf8');
     if (text.charCodeAt(0) === 0xfeff) continue;
-    const sf = ts.createSourceFile(o.path, text, ts.ScriptTarget.Latest, false);
-    const err = sf.parseDiagnostics[0];
-    const where = (p) => `${o.path}:${ts.getLineAndCharacterOfPosition(sf, p).line + 1}`;
+    const sf = program.getSourceFile(o.path);
+    if (!sf) throw new Error('not in the program: ' + o.path);
+    const err = errors.get(path.resolve(o.path));
+    const where = (p) => `${o.path}:${text.slice(0, p).split('\n').length}`;
     if (err) {
       if (o.errors.length) stats.bothReject++;
-      else { stats.weAccept++; show(`ACCEPTED ${where(err.start)} ${ts.flattenDiagnosticMessageText(err.messageText, ' ')}`); }
+      else { stats.weAccept++; show(`ACCEPTED ${where(err.pos ?? err.start)} ${err.text ?? err.messageText}`); }
       continue;
     }
     if (o.errors.length) { stats.weReject++; show(`REJECTED ${o.path}${o.errors[0]}`); continue; }
     const theirs = new Map(), ours = new Map();
     const add = (m, k, s, e) => m.set(`${k} ${s} ${e}`, (m.get(`${k} ${s} ${e}`) || 0) + 1);
     (function walk(n, parent) {
-      let k = same[ts.SyntaxKind[n.kind]] || (n.kind === ts.SyntaxKind.JsxElement && 'JSXElement');
-      if (k === 'CallExpression' && n.expression.kind === ts.SyntaxKind.ImportKeyword) k = null;
-      if (k === 'TSTypeParameter' && parent.kind === ts.SyntaxKind.MappedType) k = null;
-      if (k) add(theirs, k, ts.skipTrivia(text, n.pos), n.end);
-      ts.forEachChild(n, (c) => walk(c, n));
+      let k = kinds.get(n.kind);
+      if (k === 'CallExpression' && n.expression.kind === SyntaxKind.ImportKeyword) k = null;
+      if (k === 'TSTypeParameter' && parent.kind === SyntaxKind.MappedType) k = null;
+      if (k) add(theirs, k, skipTrivia(text, n.pos), n.end);
+      n.forEachChild((c) => walk(c, n));
     })(sf);
     (function walk(n, parent) {
       if (Array.isArray(n)) return n.forEach((c) => walk(c, parent));
@@ -77,6 +90,8 @@ for (let i = 0; i < files.length; i += 100) {
       if (k === 'TSMethodSignature' && n.kind !== 'method') k = '';
       if (k === 'TSImportType' && parent.type === 'TSTypeQuery') k = '';
       if (k === 'TSTypeQuery' && n.exprName.type === 'TSImportType') k = 'TSImportType';
+      // TypeScript has plain type references in `extends` and `implements`.
+      if (k === 'TSInterfaceHeritage' || k === 'TSClassImplements') k = 'TSTypeReference';
       if (names.has(k)) add(ours, k, n.start, n.end);
       if (n.type === 'Property' && n.shorthand) return walk(n.value, n);
       if (n.type === 'ImportSpecifier' || n.type === 'ExportSpecifier') return;
@@ -91,4 +106,5 @@ for (let i = 0; i < files.length; i += 100) {
     else stats.same++;
   }
 }
+api.close();
 console.log(`${files.length} files (${Math.min(src, files.length)} not .d.ts)`, JSON.stringify(stats));

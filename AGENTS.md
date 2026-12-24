@@ -41,14 +41,17 @@ the script again after the fix. Each one explains its usage at the top and needs
 | Language | Script | Needs |
 | --- | --- | --- |
 | JavaScript | `tools/compare_acorn.js` | `node --expose-internals` |
-| TypeScript | `tools/compare_ts.js` | The `typescript` package |
-| Python | `tools/compare_cpython.py` | CPython 3.12 |
-| Java | `tools/compare_javac.js` | JDK 21 |
+| TypeScript | `tools/compare_ts.mjs` | The `typescript` 7.1 package and its `tsc` program |
+| Python | `tools/compare_cpython.py` | CPython 3.15 |
+| Java | `tools/compare_javac.js` | JDK 27 |
 | Rust | `tools/compare_rustc.js` | rustc |
 | Ruby | `tools/compare_prism.mjs` | The `@ruby/prism` package |
-| Go | `tools/compare_go/main.go` | Go 1.24 |
+| Go | `tools/compare_go/main.go` | Go 1.27 |
 
-- Run them on real code as well as snippets. Ruby's library exposed gaps that thousands of made-up snippets missed.
+- Run them on real code as well as snippets. Ruby's and Rust's libraries exposed gaps that thousands of made-up snippets
+  missed.
+- Use the newest release of each language. New syntax often shows up in its own library first.
+- Check that a script compared as many files as you gave it.
 - A script may smooth over a naming difference between the two trees. It must not hide a difference in structure.
 - Add a case to `tests/syntax.rs` for code to accept or reject, or `tests/tree.rs` for the shape of a tree.
 - When adding a language, add a sample to `tests/robust.rs`, which feeds every sample to every parser.

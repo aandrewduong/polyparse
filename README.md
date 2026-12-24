@@ -40,8 +40,8 @@ from the measured speed to 10 MB of source, and take the best of several runs. W
 - CPU time for javac includes the JVM's compiler and garbage collector threads.
 - CPU time and memory for tsc include binding, a small step after parsing.
 - CPython's figures include building a Python object for every node.
-- Memory includes each program's startup, from 7 to 45 MB for the native parsers and 5 MB for polyparse.
-- The Rust and TypeScript speeds come from a few files repeated to about 8 MB, so they are less varied than the others.
+- Memory includes each program's startup, which is 5 MB for polyparse and several times that for most native parsers.
+- The other languages are measured on their own standard library. TypeScript is one large `.d.ts` file repeated.
 
 ## Conformance
 
@@ -50,12 +50,15 @@ The `tools/compare_*` scripts check polyparse against each language's reference 
 | Language | Accepts | Compared with | Files with the same result |
 | --- | --- | --- | --- |
 | JavaScript, JSX | ES2025 | acorn | 1,400 of 1,400 |
-| TypeScript, TSX | 5.x | TypeScript 4.5 | 541 of 541, mostly `.d.ts` |
-| Python | 3.12 | CPython 3.12 | 998 of 998 |
-| Java | 21, unnamed variables, module imports | javac 21 | 1,059 of 1,059 |
-| Ruby | 3.x | Prism 2.3 | 1,540 of 1,540 |
-| Go | 1.24 | `go/parser` 1.24 | 7,117 of 7,117 |
-| Rust | 2021 and 2024 | rustc 1.100 | Accept or reject only, on altered snippets |
+| TypeScript, TSX | 7.1 | TypeScript 7.1 | 1,565 of 1,565, mostly `.d.ts` |
+| Python | 3.15 | CPython 3.15 | 1,038 of 1,038 |
+| Java | 27 | javac 27 | 1,268 of 1,268 |
+| Ruby | 4.0 | Prism 2.3 | 1,540 of 1,540 |
+| Go | 1.27 | `go/parser` 1.27 | 11,508 of 11,508 |
+| Rust | 2024 edition and earlier | rustc 1.100 | Accept or reject only, see below |
+
+For Rust, polyparse accepts all 3,005 files of the standard library's source, unstable syntax included, and agrees with
+rustc on 694 of 700 snippets altered from it.
 
 Go is compared on every field and position, and JavaScript on the whole tree. The others are compared on the kind and
 position of their nodes, plus names and values where the script maps them. JSX has only hand-written tests.
@@ -84,6 +87,7 @@ Eclipse JDT for Java and Prism for Ruby. To see them for some code, print its tr
 - It checks syntax, not meaning. Undefined exports, duplicate declarations, types and invalid regular expressions are
   not reported.
 - Some misplaced Ruby is accepted, such as `x = foo 1 or 2`, which Ruby itself rejects.
+- A few invalid Rust literals and pre-2018 parameters are accepted, such as `fn f(&mutself)`.
 - Fields are looked up by name at run time. Unlike oxc there is no struct per node type, so the compiler does not catch
   a misspelt field.
 - Rust macro arguments are kept as text.
