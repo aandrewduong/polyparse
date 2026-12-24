@@ -1,6 +1,6 @@
 //! Go 1.27. The tree mirrors `go/ast`, with `Type` fields named `typ`.
 
-use crate::ast::{NodeId, Opt, Raw};
+use crate::ast::{Field, NodeId, Opt, Raw};
 use crate::common::*;
 use crate::kind::Kind as K;
 use crate::{Diagnostic, Span};
@@ -21,10 +21,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
     p.c
 }
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 25] = operators([
     "<<=", ">>=", "&^=", "...", "&&", "||", "<-", "++", "--", "==", "!=", "<=", ">=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=",
     "<<", ">>", "&^",
-];
+]);
 
 const ASSIGN: &[&str] = &["=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&^="];
 
@@ -84,7 +84,8 @@ impl<'a> Go<'a> {
     // ---- lexer ------------------------------------------------------------------------------------
 
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl }
+        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
     fn bad(&mut self, s: usize, nl: bool, msg: &'static str) -> Token {
@@ -98,7 +99,7 @@ impl<'a> Go<'a> {
             Tk::Num | Tk::Str | Tk::Char | Tk::Bad => true,
             Tk::Word => {
                 let t = self.text();
-                !is_keyword(t) || matches!(t, "break" | "continue" | "fallthrough" | "return")
+                !self.c.tok.keyword || matches!(t, "break" | "continue" | "fallthrough" | "return")
             }
             Tk::Punct => matches!(self.text(), "++" | "--" | ")" | "]" | "}"),
             _ => false,
@@ -109,7 +110,8 @@ impl<'a> Go<'a> {
         let mut nl = false;
         loop {
             match self.c.byte(0) {
-                b' ' | b'\t' | b'\r' => self.c.pos += 1,
+                b' ' | b'\t' => self.c.eat_spaces(),
+                b'\r' => self.c.pos += 1,
                 b'\n' => {
                     if self.ends_line() {
                         let s = self.c.pos;
@@ -125,16 +127,16 @@ impl<'a> Go<'a> {
                 }
                 b'/' if self.c.byte(1) == b'*' => {
                     let s = self.c.pos;
-                    let Some(i) = self.c.rest()[2..].find("*/") else {
+                    let Some(n) = self.c.block_comment(s + 2) else {
                         self.c.pos = self.c.src.len();
                         return self.bad(s, nl, "Unterminated comment");
                     };
-                    self.c.pos += i + 4;
+                    self.c.pos += n;
                     self.c.comment(s, true);
                     // A comment with a line break in it acts like one.
                     if self.c.src.as_bytes()[s..self.c.pos].contains(&b'\n') {
                         if self.ends_line() {
-                            return Token { kind: Tk::Newline, start: s as u32, end: s as u32, nl: true };
+                            return Token { kind: Tk::Newline, start: s as u32, end: s as u32, nl: true, keyword: false };
                         }
                         nl = true;
                     }
@@ -171,7 +173,10 @@ impl<'a> Go<'a> {
                         }
                         b'\n' => return self.bad(s, nl, "Unterminated string"),
                         0 if self.c.pos >= self.c.src.len() => return self.bad(s, nl, "Unterminated string"),
-                        _ => self.c.pos += 1,
+                        _ => {
+                            self.c.pos += 1;
+                            self.c.eat_plain();
+                        }
                     }
                 }
                 self.c.pos += 1;
@@ -206,8 +211,7 @@ impl<'a> Go<'a> {
             }
             b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'<' | b'>' | b'=' | b'!' | b'(' | b')' | b'[' | b']' | b'{' | b'}'
             | b',' | b';' | b'.' | b':' | b'~' => {
-                let long = b.get(1).is_some_and(|c| b"=&|-+<>^.".contains(c));
-                self.c.pos += if long { PUNCT.iter().find(|p| b.starts_with(p.as_bytes())).map_or(1, |p| p.len()) } else { 1 };
+                self.c.pos += operator_len(b, &PUNCT);
                 Tk::Punct
             }
             _ => {
@@ -328,7 +332,7 @@ impl<'a> Go<'a> {
     }
 
     fn is_name(&self) -> bool {
-        self.is(Tk::Word) && !is_keyword(self.text())
+        self.is(Tk::Word) && !self.c.tok.keyword
     }
 
     fn ident(&mut self) -> R<NodeId> {
@@ -364,7 +368,7 @@ impl<'a> Go<'a> {
 
     /// Comma-separated items up to and including `close`.
     fn list_until(&mut self, close: &'static str, mut f: impl FnMut(&mut Self) -> R<NodeId>) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at(close) {
             v.push(f(self)?);
             if !self.eat(",") {
@@ -394,7 +398,7 @@ impl<'a> Go<'a> {
                 None
             }
         };
-        let mut decls = Vec::new();
+        let mut decls = self.c.ast.list();
         let mut imports = true;
         while !self.is(Tk::Eof) && !self.c.gave_up {
             if self.at_end() {
@@ -459,7 +463,7 @@ impl<'a> Go<'a> {
         let tok = Span::new(t.start, t.end);
         let word = self.c.slice(t.start, t.end);
         let paren = self.eat("(");
-        let mut specs = Vec::new();
+        let mut specs = self.c.ast.list();
         if paren {
             while !self.at(")") {
                 specs.push(self.spec(word)?);
@@ -539,22 +543,22 @@ impl<'a> Go<'a> {
 
     /// Whether `P * T` or `P (T)`, parsed as an expression, must be a type parameter.
     fn splits_into_param(&self, e: NodeId, force: bool) -> bool {
-        let child = |n: &str| self.c.ast.raw_node(e, n);
+        let child = |n: Field| self.c.ast.raw_node(e, n);
         match self.kind(e) {
             K::BinaryExpr => {
-                let (Some(x), Some(y)) = (child("x"), child("y")) else { return false };
+                let (Some(x), Some(y)) = (child(name!("x")), child(name!("y"))) else { return false };
                 let force = force || self.is_type_element(y);
-                match self.c.ast.raw(e, "op") {
+                match self.c.ast.raw(e, name!("op")) {
                     Some(Raw::Text(op)) if self.c.slice(op.start, op.end) == "*" => force && self.kind(x) == K::Ident,
                     Some(Raw::Text(op)) if self.c.slice(op.start, op.end) == "|" => self.splits_into_param(x, force),
                     _ => false,
                 }
             }
             K::CallExpr => {
-                let args = self.c.ast.raw_list(e, "args");
-                child("fun").is_some_and(|f| self.kind(f) == K::Ident)
+                let args = self.c.ast.raw_list(e, name!("args"));
+                child(name!("fun")).is_some_and(|f| self.kind(f) == K::Ident)
                     && args.len() == 1
-                    && self.c.ast.raw(e, "ellipsis").is_none()
+                    && self.c.ast.raw(e, name!("ellipsis")).is_none()
                     && (force || self.is_type_element(args[0]))
             }
             _ => false,
@@ -562,12 +566,12 @@ impl<'a> Go<'a> {
     }
 
     fn is_type_element(&self, e: NodeId) -> bool {
-        let child = |n: &str| self.c.ast.raw_node(e, n).is_some_and(|c| self.is_type_element(c));
+        let child = |n: Field| self.c.ast.raw_node(e, n).is_some_and(|c| self.is_type_element(c));
         match self.kind(e) {
             K::ArrayType | K::StructType | K::FuncType | K::InterfaceType | K::MapType | K::ChanType => true,
-            K::BinaryExpr => child("x") || child("y"),
-            K::UnaryExpr => matches!(self.c.ast.raw(e, "op"), Some(Raw::Text(op)) if self.c.slice(op.start, op.end) == "~"),
-            K::ParenExpr => child("x"),
+            K::BinaryExpr => child(name!("x")) || child(name!("y")),
+            K::UnaryExpr => matches!(self.c.ast.raw(e, name!("op")), Some(Raw::Text(op)) if self.c.slice(op.start, op.end) == "~"),
+            K::ParenExpr => child(name!("x")),
             _ => false,
         }
     }
@@ -601,8 +605,8 @@ impl<'a> Go<'a> {
         let list = self.deeper(|p| p.param_list(")"))?;
         self.close(")")?;
         for (i, f) in list.iter().enumerate() {
-            let variadic = self.c.ast.raw_node(*f, "typ").is_some_and(|t| self.kind(t) == K::Ellipsis);
-            if variadic && (i + 1 < list.len() || self.c.ast.raw_list(*f, "names").len() > 1) {
+            let variadic = self.c.ast.raw_node(*f, name!("typ")).is_some_and(|t| self.kind(t) == K::Ellipsis);
+            if variadic && (i + 1 < list.len() || self.c.ast.raw_list(*f, name!("names")).len() > 1) {
                 return self.error_at(*f, "Only the last parameter can use `...`");
             }
         }
@@ -645,7 +649,7 @@ impl<'a> Go<'a> {
             }
         }
         let named = list.iter().filter(|p| p.name.is_some() && p.typ.is_some()).count();
-        let mut out = Vec::new();
+        let mut out = self.c.ast.list();
         if named == 0 {
             if constraints && !list.is_empty() {
                 return self.fail("Type parameters need a name and a constraint");
@@ -658,7 +662,7 @@ impl<'a> Go<'a> {
             }
         } else {
             // `a, b int` shares the type.
-            let mut names = Vec::new();
+            let mut names = self.c.ast.list();
             let mut start = 0;
             for p in list {
                 let Some(name) = p.name else { return self.error_at(p.typ.unwrap(), "Parameters must be all named or all unnamed") };
@@ -726,7 +730,7 @@ impl<'a> Go<'a> {
         self.bump();
         let mut comma = false;
         let args = self.deeper(|p| {
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at("]") {
                 v.push(p.expr()?);
                 comma = p.eat(",");
@@ -855,7 +859,7 @@ impl<'a> Go<'a> {
         self.bump();
         let fs = self.start();
         self.expect("{")?;
-        let mut list = Vec::new();
+        let mut list = self.c.ast.list();
         while !self.at("}") {
             list.push(self.field()?);
             self.semi()?;
@@ -867,7 +871,7 @@ impl<'a> Go<'a> {
 
     fn field(&mut self) -> R<NodeId> {
         let s = self.start();
-        let mut names = Vec::new();
+        let mut names = self.c.ast.list();
         let typ = if self.at("*") {
             self.bump();
             let xs = self.start();
@@ -901,7 +905,7 @@ impl<'a> Go<'a> {
         self.bump();
         let fs = self.start();
         self.expect("{")?;
-        let mut list = Vec::new();
+        let mut list = self.c.ast.list();
         while !self.at("}") {
             list.push(self.interface_element()?);
             self.semi()?;
@@ -962,7 +966,7 @@ impl<'a> Go<'a> {
     }
 
     fn statements(&mut self) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.is(Tk::Eof) && !self.at_any(&["}", "case", "default"]) && !self.c.gave_up {
             let (s, level, depth) = (self.start(), self.level, self.c.depth);
             match self.statement().and_then(|n| self.semi().map(|_| n)) {
@@ -1007,7 +1011,7 @@ impl<'a> Go<'a> {
 
     fn statement_inner(&mut self) -> R<NodeId> {
         let s = self.start();
-        if self.is(Tk::Word) && is_keyword(self.text()) {
+        if self.c.tok.keyword {
             match self.text() {
                 "const" | "type" | "var" => {
                     let d = self.gen_decl()?;
@@ -1095,7 +1099,7 @@ impl<'a> Go<'a> {
     /// The expression of a statement used as a condition.
     fn condition(&mut self, stmt: NodeId) -> R<NodeId> {
         match self.kind(stmt) {
-            K::ExprStmt => Ok(self.c.ast.raw_node(stmt, "x").unwrap()),
+            K::ExprStmt => Ok(self.c.ast.raw_node(stmt, name!("x")).unwrap()),
             _ => self.error_at(stmt, "Expected a condition, not a statement"),
         }
     }
@@ -1214,7 +1218,7 @@ impl<'a> Go<'a> {
         };
         let bs = self.start();
         self.expect("{")?;
-        let mut list = Vec::new();
+        let mut list = self.c.ast.list();
         while !self.at("}") {
             let cs = self.start();
             let values = if self.eat("case") {
@@ -1245,13 +1249,13 @@ impl<'a> Go<'a> {
 
     /// `x.(type)` or `v := x.(type)`.
     fn is_type_switch(&self, stmt: NodeId) -> R<bool> {
-        let guard = |e: NodeId| self.kind(e) == K::TypeAssertExpr && self.c.ast.raw_node(e, "typ").is_none();
+        let guard = |e: NodeId| self.kind(e) == K::TypeAssertExpr && self.c.ast.raw_node(e, name!("typ")).is_none();
         Ok(match self.kind(stmt) {
-            K::ExprStmt => self.c.ast.raw_node(stmt, "x").is_some_and(guard),
+            K::ExprStmt => self.c.ast.raw_node(stmt, name!("x")).is_some_and(guard),
             K::AssignStmt => {
-                let (l, r) = (self.c.ast.raw_list(stmt, "lhs"), self.c.ast.raw_list(stmt, "rhs"));
+                let (l, r) = (self.c.ast.raw_list(stmt, name!("lhs")), self.c.ast.raw_list(stmt, name!("rhs")));
                 let yes = l.len() == 1 && r.len() == 1 && guard(r[0]);
-                if yes && !matches!(self.c.ast.raw(stmt, "tok"), Some(Raw::Text(t)) if self.c.slice(t.start, t.end) == ":=") {
+                if yes && !matches!(self.c.ast.raw(stmt, name!("tok")), Some(Raw::Text(t)) if self.c.slice(t.start, t.end) == ":=") {
                     return self.error_at(stmt, "Expected `:=` in the type switch");
                 }
                 yes
@@ -1265,7 +1269,7 @@ impl<'a> Go<'a> {
         self.bump();
         let bs = self.start();
         self.expect("{")?;
-        let mut list = Vec::new();
+        let mut list = self.c.ast.list();
         while !self.at("}") {
             let cs = self.start();
             let comm = if self.eat("case") {
@@ -1273,9 +1277,8 @@ impl<'a> Go<'a> {
                 let one = match self.kind(c) {
                     K::SendStmt | K::ExprStmt => true,
                     K::AssignStmt => {
-                        let define =
-                            matches!(self.c.ast.raw(c, "tok"), Some(Raw::Text(t)) if matches!(self.c.slice(t.start, t.end), "=" | ":="));
-                        define && self.c.ast.raw_list(c, "rhs").len() == 1
+                        let define = matches!(self.c.ast.raw(c, name!("tok")), Some(Raw::Text(t)) if matches!(self.c.slice(t.start, t.end), "=" | ":="));
+                        define && self.c.ast.raw_list(c, name!("rhs")).len() == 1
                     }
                     _ => false,
                 };
@@ -1303,7 +1306,8 @@ impl<'a> Go<'a> {
     // ---- expressions -----------------------------------------------------------------------------------------
 
     fn expr_list(&mut self) -> R<Vec<NodeId>> {
-        let mut v = vec![self.expr()?];
+        let first = self.expr()?;
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             v.push(self.expr()?);
         }
@@ -1426,7 +1430,7 @@ impl<'a> Go<'a> {
                     self.bump();
                     let mut spread = false;
                     let args = self.deeper(|p| {
-                        let mut v = Vec::new();
+                        let mut v = p.c.ast.list();
                         while !p.at(")") && !spread {
                             v.push(p.expr()?);
                             spread = p.eat("...");
@@ -1457,7 +1461,7 @@ impl<'a> Go<'a> {
         self.bump();
         let mut parts = [None; 3];
         let mut colons = 0;
-        let mut args = Vec::new();
+        let mut args = self.c.ast.list();
         self.deeper(|p| {
             if !p.at(":") {
                 parts[0] = Some(p.expr()?);

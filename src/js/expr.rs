@@ -97,7 +97,7 @@ impl<'a> Js<'a> {
         if !self.at(",") {
             return Ok(first);
         }
-        let mut list = vec![first];
+        let mut list = self.c.ast.list_of(first);
         while self.eat(",") {
             list.push(self.assign()?);
         }
@@ -144,7 +144,7 @@ impl<'a> Js<'a> {
         match self.c.ast.kind(id) {
             K::Identifier | K::MemberExpression => Ok(()),
             K::TSNonNullExpression | K::TSAsExpression | K::TSSatisfiesExpression | K::TSTypeAssertion => {
-                let e = self.c.ast.raw_node(id, "expression").unwrap();
+                let e = self.c.ast.raw_node(id, name!("expression")).unwrap();
                 self.simple_target(e)
             }
             // Sloppy-mode web compatibility: `f() = 1` is a runtime error.
@@ -168,18 +168,18 @@ impl<'a> Js<'a> {
         match kind {
             K::ObjectExpression => {
                 self.c.ast.set_kind(id, K::ObjectPattern);
-                let list = self.c.ast.raw_list(id, "properties");
+                let list = self.c.ast.raw_list(id, name!("properties"));
                 self.rest_is_last(id, &list)?;
                 for p in list {
                     if self.c.ast.kind(p) == K::SpreadElement {
                         // Unlike in arrays, this can only be a simple target.
-                        let a = self.c.ast.raw_node(p, "argument").unwrap();
+                        let a = self.c.ast.raw_node(p, name!("argument")).unwrap();
                         self.simple_target(a)?;
                         self.to_pattern(p)?;
-                    } else if matches!(self.c.ast.raw(p, "kind"), Some(Raw::Static("init")))
-                        && matches!(self.c.ast.raw(p, "method"), Some(Raw::Bool(false)))
+                    } else if matches!(self.c.ast.raw(p, name!("kind")), Some(Raw::Static("init")))
+                        && matches!(self.c.ast.raw(p, name!("method")), Some(Raw::Bool(false)))
                     {
-                        let v = self.c.ast.raw_node(p, "value").unwrap();
+                        let v = self.c.ast.raw_node(p, name!("value")).unwrap();
                         self.to_pattern(v)?;
                     } else {
                         return self.bad_target(p);
@@ -189,7 +189,7 @@ impl<'a> Js<'a> {
             }
             K::ArrayExpression => {
                 self.c.ast.set_kind(id, K::ArrayPattern);
-                let list = self.c.ast.raw_list(id, "elements");
+                let list = self.c.ast.raw_list(id, name!("elements"));
                 self.rest_is_last(id, &list)?;
                 for p in list {
                     self.to_pattern(p)?;
@@ -198,12 +198,12 @@ impl<'a> Js<'a> {
             }
             K::SpreadElement => {
                 self.c.ast.set_kind(id, K::RestElement);
-                let a = self.c.ast.raw_node(id, "argument").unwrap();
+                let a = self.c.ast.raw_node(id, name!("argument")).unwrap();
                 self.to_pattern(a)
             }
-            K::AssignmentExpression if matches!(self.c.ast.raw(id, "operator"), Some(Raw::Static("="))) => {
+            K::AssignmentExpression if matches!(self.c.ast.raw(id, name!("operator")), Some(Raw::Static("="))) => {
                 self.c.ast.set_kind(id, K::AssignmentPattern);
-                self.c.ast.set(id, "operator", Raw::Skip);
+                self.c.ast.set(id, name!("operator"), Raw::Skip);
                 Ok(())
             }
             K::ObjectPattern | K::ArrayPattern | K::AssignmentPattern => Ok(()),
@@ -418,8 +418,8 @@ impl<'a> Js<'a> {
             if op == "??" {
                 // A parenthesised operand starts after its parenthesis.
                 for (n, start) in [(left, s), (right, rs)] {
-                    let mixed =
-                        self.c.ast.kind(n) == K::LogicalExpression && !matches!(self.c.ast.raw(n, "operator"), Some(Raw::Static("??")));
+                    let mixed = self.c.ast.kind(n) == K::LogicalExpression
+                        && !matches!(self.c.ast.raw(n, name!("operator")), Some(Raw::Static("??")));
                     if mixed && self.c.ast.span(n).start == start {
                         return self.fail("Parenthesise `||` or `&&` when mixing it with `??`");
                     }
@@ -626,7 +626,7 @@ impl<'a> Js<'a> {
     pub(super) fn args(&mut self) -> R<Vec<NodeId>> {
         self.expect("(")?;
         self.bracketed(|p| {
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at(")") {
                 v.push(p.spread_or_assign()?);
                 if !p.eat(",") {
@@ -667,8 +667,8 @@ impl<'a> Js<'a> {
         let mut callee = self.tail(cs, base, false)?;
         let mut ta = None;
         if self.c.ast.kind(callee) == K::TSInstantiationExpression && self.c.ast.span(callee).end == self.c.prev_end {
-            ta = self.c.ast.raw_node(callee, "typeArguments");
-            callee = self.c.ast.raw_node(callee, "expression").unwrap();
+            ta = self.c.ast.raw_node(callee, name!("typeArguments"));
+            callee = self.c.ast.raw_node(callee, name!("expression")).unwrap();
         }
         let args = if self.at("(") { self.args()? } else { Vec::new() };
         Ok(node!(self, NewExpression, s, { callee: callee, typeArguments: Opt(ta), arguments: args }))
@@ -801,7 +801,7 @@ impl<'a> Js<'a> {
 
     pub(super) fn template(&mut self, tagged: bool) -> R<NodeId> {
         let s = self.start();
-        let (mut quasis, mut exprs) = (Vec::new(), Vec::new());
+        let (mut quasis, mut exprs) = (self.c.ast.list(), self.c.ast.list());
         loop {
             let q = self.quasi(tagged)?;
             quasis.push(q.0);
@@ -869,7 +869,7 @@ impl<'a> Js<'a> {
         let s = self.start();
         self.bump();
         let list = self.bracketed(|p| {
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at("}") {
                 v.push(if p.at("...") { p.spread_or_assign()? } else { p.property()? });
                 if !p.eat(",") {

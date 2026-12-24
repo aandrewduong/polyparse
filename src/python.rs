@@ -27,10 +27,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
     p.c
 }
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 24] = operators([
     "**=", "//=", ">>=", "<<=", "...", "!=", "->", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "@=", "==", "<=", ">=", "<<",
     ">>", "**", "//",
-];
+]);
 
 fn is_keyword(t: &str) -> bool {
     matches!(
@@ -90,7 +90,8 @@ fn string_start(b: &[u8]) -> Option<usize> {
 
 impl<'a> Py<'a> {
     fn token(&self, kind: Tk, s: usize) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl: false }
+        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl: false, keyword }
     }
 
     fn bad(&mut self, s: usize, msg: &'static str) -> Token {
@@ -211,7 +212,7 @@ impl<'a> Py<'a> {
                 self.token(Tk::Punct, s)
             }
             b'+' | b'-' | b'*' | b'/' | b'%' | b'@' | b'&' | b'|' | b'^' | b'~' | b'<' | b'>' | b'=' | b'!' | b':' | b',' | b';' | b'.' => {
-                self.c.pos += PUNCT.iter().find(|p| b.starts_with(p.as_bytes())).map_or(1, |p| p.len());
+                self.c.pos += operator_len(b, &PUNCT);
                 self.token(Tk::Punct, s)
             }
             _ => {
@@ -299,7 +300,10 @@ impl<'a> Py<'a> {
                     self.c.pos += n;
                     return self.token(Tk::Str, s);
                 }
-                _ => self.c.pos += 1,
+                _ => {
+                    self.c.pos += 1;
+                    self.c.eat_plain();
+                }
             }
         }
     }
@@ -440,13 +444,13 @@ impl<'a> Py<'a> {
     }
 
     fn is_name(&self) -> bool {
-        self.is(Tk::Word) && !is_keyword(self.text())
+        self.is(Tk::Word) && !self.c.tok.keyword
     }
 
     // ---- statements --------------------------------------------------------
 
     fn statements(&mut self, top: bool) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.is(Tk::Eof) && !self.c.gave_up {
             if self.is(Tk::Dedent) {
                 if !top {
@@ -513,7 +517,7 @@ impl<'a> Py<'a> {
 
     fn block(&mut self) -> R<Vec<NodeId>> {
         self.expect(":")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         if !self.is(Tk::Newline) {
             self.simple_line(&mut v)?;
             return Ok(v);
@@ -566,7 +570,7 @@ impl<'a> Py<'a> {
             "class" => self.class(Vec::new())?,
             "async" => self.async_statement(Vec::new())?,
             "@" => {
-                let mut d = Vec::new();
+                let mut d = self.c.ast.list();
                 while self.eat("@") {
                     d.push(self.named()?);
                     if !self.is(Tk::Newline) {
@@ -642,7 +646,7 @@ impl<'a> Py<'a> {
         if self.at("(") {
             items = self.attempt(|p| {
                 p.bump();
-                let mut v = Vec::new();
+                let mut v = p.c.ast.list();
                 while !p.at(")") {
                     v.push(p.with_item()?);
                     if !p.eat(",") {
@@ -692,7 +696,7 @@ impl<'a> Py<'a> {
         let s = self.start();
         self.bump();
         let body = self.block()?;
-        let mut handlers = Vec::new();
+        let mut handlers = self.c.ast.list();
         let mut star = false;
         while self.at("except") {
             let hs = self.start();
@@ -706,7 +710,7 @@ impl<'a> Py<'a> {
                 ty = Some(first);
                 if self.at(",") {
                     // Since 3.14, several types need no parentheses unless `as` follows.
-                    let mut elts = vec![first];
+                    let mut elts = self.c.ast.list_of(first);
                     while self.eat(",") && !self.at(":") {
                         elts.push(self.expr()?);
                     }
@@ -764,7 +768,7 @@ impl<'a> Py<'a> {
     }
 
     fn type_params(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         if !self.eat("[") {
             return Ok(v);
         }
@@ -795,8 +799,8 @@ impl<'a> Py<'a> {
     /// Parameters up to `close`. Lambdas have no annotations.
     fn parameters(&mut self, close: &str, annotated: bool) -> R<NodeId> {
         let s = self.start();
-        let (mut posonly, mut args, mut kwonly) = (Vec::new(), Vec::new(), Vec::new());
-        let (mut defaults, mut kw_defaults) = (Vec::new(), Vec::<Option<NodeId>>::new());
+        let (mut posonly, mut args, mut kwonly) = (self.c.ast.list(), self.c.ast.list(), self.c.ast.list());
+        let (mut defaults, mut kw_defaults) = (self.c.ast.list(), Vec::<Option<NodeId>>::new());
         let (mut vararg, mut kwarg) = (None, None);
         let mut star = false;
         while !self.at(close) {
@@ -914,7 +918,7 @@ impl<'a> Py<'a> {
                 }
                 "del" => {
                     self.bump();
-                    let mut targets = Vec::new();
+                    let mut targets = self.c.ast.list();
                     loop {
                         let t = self.bit_or()?;
                         self.set_ctx(t, "Del")?;
@@ -963,7 +967,7 @@ impl<'a> Py<'a> {
     fn import(&mut self, lazy: bool) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        let mut names = Vec::new();
+        let mut names = self.c.ast.list();
         loop {
             let a = self.start();
             let name = self.dotted()?;
@@ -986,7 +990,7 @@ impl<'a> Py<'a> {
         }
         let module = if self.at("import") && level > 0 { None } else { Some(self.dotted()?) };
         self.expect("import")?;
-        let mut names = Vec::new();
+        let mut names = self.c.ast.list();
         let a = self.start();
         if self.at("*") {
             let t = self.bump();
@@ -1027,7 +1031,7 @@ impl<'a> Py<'a> {
                 target: first, annotation: ann, value: value, simple: f64::from(u8::from(simple)) }));
         }
         if self.at("=") {
-            let mut targets = Vec::new();
+            let mut targets = self.c.ast.list();
             let mut value = first;
             while self.eat("=") {
                 self.set_ctx(value, "Store")?;
@@ -1054,11 +1058,11 @@ impl<'a> Py<'a> {
         match self.c.ast.kind(id) {
             K::Name | K::Attribute | K::Subscript => {}
             K::Starred if ctx == "Store" => {
-                let v = self.c.ast.raw_node(id, "value").unwrap();
+                let v = self.c.ast.raw_node(id, name!("value")).unwrap();
                 self.set_ctx(v, ctx)?;
             }
             K::List | K::Tuple => {
-                for e in self.c.ast.raw_list(id, "elts") {
+                for e in self.c.ast.raw_list(id, name!("elts")) {
                     self.set_ctx(e, ctx)?;
                 }
             }
@@ -1068,7 +1072,7 @@ impl<'a> Py<'a> {
                 return Err(Box::new(Diagnostic { message, span: self.c.ast.span(id) }));
             }
         }
-        self.c.ast.set(id, "ctx", Raw::Static(ctx));
+        self.c.ast.set(id, name!("ctx"), Raw::Static(ctx));
         Ok(())
     }
 
@@ -1092,14 +1096,14 @@ impl<'a> Py<'a> {
             return self.fail("Expected an indented block of `case` clauses");
         }
         self.bump_layout();
-        let mut cases = Vec::new();
+        let mut cases = self.c.ast.list();
         while !matches!(self.c.tok.kind, Tk::Dedent | Tk::Eof) {
             let cs = self.start();
             self.expect("case")?;
             let ps = self.start();
             let mut pattern = self.star_pattern()?;
             if self.at(",") {
-                let mut v = vec![pattern];
+                let mut v = self.c.ast.list_of(pattern);
                 while self.eat(",") && !self.at_any(&[":", "if"]) {
                     v.push(self.star_pattern()?);
                 }
@@ -1133,7 +1137,7 @@ impl<'a> Py<'a> {
             let first = p.closed_pattern()?;
             let mut n = first;
             if p.at("|") {
-                let mut v = vec![first];
+                let mut v = p.c.ast.list_of(first);
                 while p.eat("|") {
                     v.push(p.closed_pattern()?);
                 }
@@ -1162,7 +1166,7 @@ impl<'a> Py<'a> {
                 open @ ("(" | "[") => {
                     let close = if open == "(" { ")" } else { "]" };
                     self.bump();
-                    let mut v = Vec::new();
+                    let mut v = self.c.ast.list();
                     let mut comma = false;
                     while !self.at(close) {
                         v.push(self.star_pattern()?);
@@ -1179,7 +1183,7 @@ impl<'a> Py<'a> {
                 }
                 "{" => {
                     self.bump();
-                    let (mut keys, mut patterns, mut rest) = (Vec::new(), Vec::new(), None);
+                    let (mut keys, mut patterns, mut rest) = (self.c.ast.list(), self.c.ast.list(), None);
                     while !self.at("}") {
                         if self.eat("**") {
                             rest = Some(self.name_span()?);
@@ -1222,7 +1226,7 @@ impl<'a> Py<'a> {
                 if !self.eat("(") {
                     return Ok(node!(self, MatchValue, s, { value: e }));
                 }
-                let (mut patterns, mut names, mut kw) = (Vec::new(), Vec::new(), Vec::new());
+                let (mut patterns, mut names, mut kw) = (self.c.ast.list(), self.c.ast.list(), self.c.ast.list());
                 while !self.at(")") {
                     if self.is(Tk::Word) && self.look().0 == "=" {
                         names.push(self.identifier()?);
@@ -1274,7 +1278,7 @@ impl<'a> Py<'a> {
         if !self.at(",") {
             return Ok(first);
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             if self.ends_expr() {
                 break;
@@ -1386,7 +1390,7 @@ impl<'a> Py<'a> {
         }
         let s = self.start();
         let left = self.bit_or()?;
-        let (mut ops, mut rest) = (Vec::new(), Vec::new());
+        let (mut ops, mut rest) = (self.c.ast.list(), self.c.ast.list());
         loop {
             let os = self.start();
             let k = match self.text() {
@@ -1500,7 +1504,7 @@ impl<'a> Py<'a> {
         if !self.at(",") && self.c.ast.kind(first) != K::Starred {
             return Ok(first);
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             if self.at("]") {
                 break;
@@ -1531,7 +1535,7 @@ impl<'a> Py<'a> {
     fn args(&mut self) -> R<(Vec<NodeId>, Vec<NodeId>)> {
         let open = self.start();
         self.expect("(")?;
-        let (mut args, mut keywords) = (Vec::new(), Vec::new());
+        let (mut args, mut keywords) = (self.c.ast.list(), self.c.ast.list());
         let mut unpacked = false;
         while !self.at(")") {
             let s = self.start();
@@ -1583,7 +1587,7 @@ impl<'a> Py<'a> {
     }
 
     fn comprehensions(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while self.at_any(&["for", "async"]) {
             let s = self.start();
             let is_async = self.eat("async");
@@ -1591,7 +1595,7 @@ impl<'a> Py<'a> {
             let target = self.targets()?;
             self.expect("in")?;
             let iter = self.or_test()?;
-            let mut ifs = Vec::new();
+            let mut ifs = self.c.ast.list();
             while self.eat("if") {
                 let t = self.or_test()?;
                 // A walrus is not allowed here without parentheses.
@@ -1609,6 +1613,9 @@ impl<'a> Py<'a> {
             Tk::Num => {
                 let t = self.bump();
                 let raw = Span::new(t.start, t.end);
+                if let Some(v) = small_int(self.c.slice(t.start, t.end)) {
+                    return Ok(node!(self, Constant, s, { value: v, literal: "int", raw: raw }));
+                }
                 let text = self.c.slice(t.start, t.end).replace('_', "").to_ascii_lowercase();
                 let radix = match text.get(..2) {
                     Some("0x") => 16,
@@ -1640,7 +1647,7 @@ impl<'a> Py<'a> {
                         self.bump();
                         Ok(node!(self, Constant, s, { value: t == "True", literal: "bool" }))
                     }
-                    _ if is_keyword(t) => self.unexpected(),
+                    _ if self.c.tok.keyword => self.unexpected(),
                     _ => {
                         let id = self.name_span()?;
                         Ok(node!(self, Name, s, { id: id, ctx: "Load" }))
@@ -1701,7 +1708,7 @@ impl<'a> Py<'a> {
 
     /// The rest of a bracketed list whose first element is parsed.
     fn elements(&mut self, first: NodeId, close: &'static str) -> R<Vec<NodeId>> {
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             if self.at(close) {
                 break;
@@ -1715,7 +1722,7 @@ impl<'a> Py<'a> {
     fn dict_or_set(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        let (mut keys, mut values) = (Vec::<Option<NodeId>>::new(), Vec::new());
+        let (mut keys, mut values) = (Vec::<Option<NodeId>>::new(), self.c.ast.list());
         if !self.at_any(&["}", "**"]) {
             let first = self.star_or(Self::named)?;
             if self.at_any(&["for", "async"]) {
@@ -1768,6 +1775,19 @@ impl<'a> Py<'a> {
     /// One or more adjacent string literals.
     fn strings(&mut self) -> R<NodeId> {
         let s = self.start();
+        // Nearly every string is a single plain one, whose value is just a part of the source.
+        let (text, before) = (self.text(), self.c.tok);
+        let quote = text.as_bytes()[0];
+        if before.kind == Tk::Str && matches!(quote, b'"' | b'\'') && !text.contains(['\\', '\r']) {
+            let n = if text.len() >= 6 && text.as_bytes()[1..].starts_with(&[quote; 2]) { 3 } else { 1 };
+            let mark = self.c.mark();
+            self.bump();
+            if !matches!(self.c.tok.kind, Tk::Str | Tk::Template) {
+                let value = Span::new(before.start + n, before.end - n);
+                return Ok(node!(self, Constant, s, { value: value, literal: "str" }));
+            }
+            self.c.reset(mark);
+        }
         let mut p = Pieces::default();
         let (mut formatted, mut bytes, mut template) = (false, None, None);
         while matches!(self.c.tok.kind, Tk::Str | Tk::Template) {
@@ -1786,7 +1806,9 @@ impl<'a> Py<'a> {
             }
             template = Some(is_template);
             p.template = is_template;
-            let n = if text[q + 1..].starts_with(&text[q..q + 1].repeat(2)) && text.len() >= q + if self.is(Tk::Str) { 6 } else { 3 } {
+            let n = if text.as_bytes()[q + 1..].starts_with(&[text.as_bytes()[q]; 2])
+                && text.len() >= q + if self.is(Tk::Str) { 6 } else { 3 }
+            {
                 3
             } else {
                 1
@@ -1897,7 +1919,7 @@ impl<'a> Py<'a> {
                     from = self.c.pos;
                 }
                 b'}' => {
-                    self.c.tok = Token { kind: Tk::Punct, start: self.c.pos as u32, end: self.c.pos as u32 + 1, nl: false };
+                    self.c.tok = Token { kind: Tk::Punct, start: self.c.pos as u32, end: self.c.pos as u32 + 1, nl: false, keyword: false };
                     self.c.pos += 1;
                     return self.fail("A single `}` is not allowed in an f-string");
                 }
@@ -1907,7 +1929,10 @@ impl<'a> Py<'a> {
                     self.replacement(raw, p)?;
                     from = self.c.pos;
                 }
-                _ => self.c.pos += 1,
+                _ => {
+                    self.c.pos += 1;
+                    self.c.eat_plain();
+                }
             }
         }
     }

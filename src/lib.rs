@@ -177,7 +177,7 @@ impl<'a> Source<'a> {
         c.comments.sort_by_key(|c| c.span.start);
         c.comments.dedup();
         let module_record = match self.ty.language {
-            Language::JavaScript | Language::TypeScript => ModuleRecord::collect(&c.ast),
+            Language::JavaScript | Language::TypeScript => ModuleRecord::collect(&c.ast, c.diags.is_empty()),
             _ => ModuleRecord::default(),
         };
         ParserReturn { program: c.ast, diagnostics: c.diags, comments: c.comments, module_record, fatal_error: c.gave_up }

@@ -74,7 +74,14 @@ the script again after the fix. Each one explains its usage at the top and needs
 
 Measure release builds, before and after, on several languages, and report peak memory as well as speed. Changes to
 `src/ast.rs` and `src/common.rs` affect every language. For a change that should not alter the trees, compare the output
-of `examples/dump.rs` from before and after: it should be identical.
+of `examples/dump.rs` from before and after: it should be identical, for broken code as well.
+
+- Compare tokens with literals through `at`, which compiles to a length check and an integer comparison. Reserved words
+  are recognised once, when lexed: use `c.tok.keyword`.
+- Start a list of nodes with `c.ast.list()`, which reuses memory, unless it is usually empty and then dropped.
+- `raw` and `set` take `name!("field")`, which is resolved while compiling.
+- Profile first. Of the ideas that sounded good, skipping eight spaces at a time and avoiding the second parse of
+  CommonJS files gained nothing.
 
 ## Benchmark claims
 

@@ -63,6 +63,8 @@ pub(crate) struct Token {
     pub end: u32,
     /// A line break precedes this token.
     pub nl: bool,
+    /// A `Word` that is one of the language's reserved words.
+    pub keyword: bool,
 }
 
 /// State common to all parsers.
@@ -82,6 +84,8 @@ pub(crate) struct Core<'a> {
     stack: u32,
     pub too_deep: bool,
     pub gave_up: bool,
+    /// Looking ahead: errors are only counted, so they need no text.
+    pub quiet: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -112,7 +116,7 @@ impl<'a> Core<'a> {
             src,
             ast: Ast::new(src),
             pos: 0,
-            tok: Token { kind: Tk::Eof, start: 0, end: 0, nl: false },
+            tok: Token { kind: Tk::Eof, start: 0, end: 0, nl: false, keyword: false },
             prev_end: 0,
             diags: Vec::new(),
             comments: Vec::new(),
@@ -122,6 +126,7 @@ impl<'a> Core<'a> {
             stack,
             too_deep: false,
             gave_up: false,
+            quiet: false,
         }
     }
     #[inline]
@@ -161,29 +166,53 @@ impl<'a> Core<'a> {
         self.ast.reset(m.ast);
     }
     /// Advances over identifier characters.
+    #[inline]
     pub fn eat_word(&mut self) {
         let b = self.src.as_bytes();
-        while self.pos < b.len() {
-            let c = b[self.pos];
-            if c.is_ascii_alphanumeric() || c == b'_' {
+        loop {
+            while b.get(self.pos).is_some_and(|c| WORD[*c as usize]) {
                 self.pos += 1;
-            } else if c >= 0x80 {
-                let ch = self.rest().chars().next().unwrap();
-                if !is_ident_char(ch) {
-                    break;
-                }
-                self.pos += ch.len_utf8();
-            } else {
-                break;
+            }
+            if b.get(self.pos).is_none_or(|c| *c < 0x80) {
+                return;
+            }
+            let ch = self.rest().chars().next().unwrap();
+            if !is_ident_char(ch) {
+                return;
+            }
+            self.pos += ch.len_utf8();
+        }
+    }
+    /// Advances over spaces and tabs.
+    #[inline]
+    pub fn eat_spaces(&mut self) {
+        let b = self.src.as_bytes();
+        while matches!(b.get(self.pos), Some(b' ' | b'\t')) {
+            self.pos += 1;
+        }
+    }
+    /// Advances over characters that mean nothing special in any string.
+    #[inline]
+    pub fn eat_plain(&mut self) {
+        let b = self.src.as_bytes();
+        while b.get(self.pos).is_some_and(|c| WORD[*c as usize]) {
+            self.pos += 1;
+        }
+    }
+    /// The length of the text up to and including `*/`.
+    pub fn block_comment(&self, from: usize) -> Option<usize> {
+        let mut at = from;
+        loop {
+            at += self.src[at..].find('/')? + 1;
+            if at > from + 1 && self.src.as_bytes()[at - 2] == b'*' {
+                return Some(at - self.pos);
             }
         }
     }
     /// Skips to the end of the current line, not consuming the break.
     pub fn eat_line(&mut self) {
         let b = self.src.as_bytes();
-        while self.pos < b.len() && b[self.pos] != b'\n' {
-            self.pos += 1;
-        }
+        self.pos = self.src[self.pos..].find('\n').map_or(b.len(), |i| self.pos + i);
         if self.pos > 0 && self.pos < b.len() && b[self.pos - 1] == b'\r' {
             self.pos -= 1;
         }
@@ -195,6 +224,64 @@ impl<'a> Core<'a> {
     pub fn comment(&mut self, start: usize, block: bool) {
         self.comments.push(Comment { span: Span::new(start as u32, self.pos as u32), block });
     }
+}
+
+/// ASCII characters of names.
+const WORD: [bool; 256] = {
+    let mut t = [false; 256];
+    let mut i = 0;
+    while i < 128 {
+        t[i] = (i as u8).is_ascii_alphanumeric() || i as u8 == b'_';
+        i += 1;
+    }
+    t
+};
+
+/// The value of a short decimal integer, which is what nearly all number literals are.
+#[inline]
+pub(crate) fn small_int(t: &str) -> Option<f64> {
+    let b = t.as_bytes();
+    if b.len() > 9 || b.is_empty() || (b[0] == b'0' && b.len() > 1) || !b.iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    Some(f64::from(b.iter().fold(0, |a, c| a * 10 + u32::from(c - b'0'))))
+}
+
+/// An operator of two to four characters, ready to compare in one step.
+pub(crate) struct Op {
+    key: u32,
+    mask: u32,
+    len: usize,
+}
+
+pub(crate) const fn operators<const N: usize>(list: [&str; N]) -> [Op; N] {
+    let mut out = [const { Op { key: 0, mask: 0, len: 0 } }; N];
+    let mut i = 0;
+    while i < N {
+        let b = list[i].as_bytes();
+        let mut j = 0;
+        while j < b.len() {
+            out[i].key |= (b[j] as u32) << (8 * j);
+            out[i].mask |= 0xff << (8 * j);
+            j += 1;
+        }
+        out[i].len = b.len();
+        i += 1;
+    }
+    out
+}
+
+/// The length of the operator at the start of `b`, given the longer ones, longest first.
+#[inline]
+pub(crate) fn operator_len(b: &[u8], long: &[Op]) -> usize {
+    let Some(second) = b.get(1) else { return 1 };
+    // Most operators and brackets are followed by a space or a name.
+    if WORD[*second as usize] || matches!(second, b' ' | b'\n' | b'\r' | b'(' | b')' | b'"' | b'\'' | b';' | b',') {
+        return 1;
+    }
+    let at = |i: usize| b.get(i).map_or(0, |c| u32::from(*c) << (8 * i));
+    let word = at(0) | at(1) | at(2) | at(3);
+    long.iter().find(|o| word & o.mask == o.key).map_or(1, |o| o.len)
 }
 
 pub(crate) fn is_ident_start(c: char) -> bool {
@@ -241,18 +328,19 @@ macro_rules! common_methods {
             self.c.tok = self.lex();
             t
         }
-        #[inline]
+        // Always inline, so that comparing with a literal takes an instruction or two.
+        #[inline(always)]
         fn at(&self, s: &str) -> bool {
             let t = self.c.tok;
             (t.end - t.start) as usize == s.len()
                 && self.c.src.as_bytes()[t.start as usize..t.end as usize] == *s.as_bytes()
                 && t.kind != Tk::Special
         }
-        #[inline]
+        #[inline(always)]
         fn at_any(&self, s: &[&str]) -> bool {
             s.iter().any(|s| self.at(s))
         }
-        #[inline]
+        #[inline(always)]
         fn eat(&mut self, s: &str) -> bool {
             let hit = self.at(s);
             if hit {
@@ -264,6 +352,9 @@ macro_rules! common_methods {
             if self.at(s) {
                 Ok(self.bump())
             } else {
+                if self.c.quiet {
+                    return self.fail("");
+                }
                 self.fail(format!("Expected `{s}` but found {}", self.found()))
             }
         }
@@ -301,6 +392,9 @@ macro_rules! common_methods {
             Err(Box::new(Diagnostic { message, span: Span::new(t.start, t.end) }))
         }
         fn unexpected<T>(&self) -> R<T> {
+            if self.c.quiet {
+                return self.fail("");
+            }
             self.fail(format!("Unexpected {}", self.found()))
         }
         #[allow(dead_code)]

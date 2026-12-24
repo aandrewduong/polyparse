@@ -30,10 +30,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
     p.c
 }
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 25] = operators([
     ">>>=", "...", "<<=", ">>=", ">>>", "->", "::", "++", "--", "&&", "||", "==", "!=", "<=", ">=", "+=", "-=", "*=", "/=", "&=", "|=",
     "^=", "%=", "<<", ">>",
-];
+]);
 
 fn is_keyword(t: &str) -> bool {
     matches!(
@@ -135,14 +135,16 @@ impl<'a> Java<'a> {
     common_methods!();
 
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl }
+        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
     fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
             match self.c.byte(0) {
-                b' ' | b'\t' | b'\r' | 0x0c => self.c.pos += 1,
+                b' ' | b'\t' => self.c.eat_spaces(),
+                b'\r' | 0x0c => self.c.pos += 1,
                 b'\n' => {
                     nl = true;
                     self.c.pos += 1;
@@ -154,8 +156,8 @@ impl<'a> Java<'a> {
                 }
                 b'/' if self.c.byte(1) == b'*' => {
                     let s = self.c.pos;
-                    match self.c.rest()[2..].find("*/") {
-                        Some(i) => self.c.pos += i + 4,
+                    match self.c.block_comment(s + 2) {
+                        Some(n) => self.c.pos += n,
                         None => {
                             self.c.pos = self.c.src.len();
                             self.c.lex_error = "Unterminated comment";
@@ -246,7 +248,7 @@ impl<'a> Java<'a> {
             }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b'.' | b'@' | b'=' | b'<' | b'>' | b'!' | b'~' | b'?' | b':' | b'+'
             | b'-' | b'*' | b'/' | b'&' | b'|' | b'^' | b'%' => {
-                self.c.pos += PUNCT.iter().find(|p| b.starts_with(p.as_bytes())).map_or(1, |p| p.len());
+                self.c.pos += operator_len(b, &PUNCT);
                 Tk::Punct
             }
             _ => {
@@ -314,14 +316,16 @@ impl<'a> Java<'a> {
     fn looks_like(&mut self, f: impl FnOnce(&mut Self) -> R<bool>) -> bool {
         let m = self.c.mark();
         let depth = self.c.depth;
+        let quiet = std::mem::replace(&mut self.c.quiet, true);
         let r = f(self).unwrap_or(false);
+        self.c.quiet = quiet;
         self.c.reset(m);
         self.c.depth = depth;
         r
     }
 
     fn is_name(&self) -> bool {
-        self.is(Tk::Special) || (self.is(Tk::Word) && !is_keyword(self.text()))
+        self.is(Tk::Special) || (self.is(Tk::Word) && !self.c.tok.keyword)
     }
 
     /// The name of something new, which may be `_` for "unnamed".
@@ -369,8 +373,9 @@ impl<'a> Java<'a> {
         Ok(n)
     }
 
-    fn comma<T>(&mut self, mut f: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
-        let mut v = vec![f(self)?];
+    fn comma(&mut self, mut f: impl FnMut(&mut Self) -> R<NodeId>) -> R<Vec<NodeId>> {
+        let first = f(self)?;
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             v.push(f(self)?);
         }
@@ -410,7 +415,7 @@ impl<'a> Java<'a> {
 
     fn unit(&mut self) {
         let (mut package, mut module) = (None, None);
-        let (mut imports, mut types) = (Vec::new(), Vec::new());
+        let (mut imports, mut types) = (self.c.ast.list(), self.c.ast.list());
         let mut stray = false;
         while !self.is(Tk::Eof) && !self.c.gave_up {
             let s = self.start();
@@ -493,7 +498,7 @@ impl<'a> Java<'a> {
         self.expect("module")?;
         let name = self.qualified()?;
         self.expect("{")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") {
             let ds = self.start();
             let word = self.text();
@@ -539,7 +544,7 @@ impl<'a> Java<'a> {
 
     /// Modifiers and annotations, in source order.
     fn modifiers(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         let mut seen = 0u32;
         loop {
             let s = self.start();
@@ -579,11 +584,11 @@ impl<'a> Java<'a> {
 
     /// Whether a list of modifiers holds one of these keywords.
     fn has(&self, modifiers: &[NodeId], words: &[&str]) -> bool {
-        modifiers.iter().any(|m| matches!(self.c.ast.raw(*m, "keyword"), Some(Raw::Static(k)) if words.contains(&k)))
+        modifiers.iter().any(|m| matches!(self.c.ast.raw(*m, name!("keyword")), Some(Raw::Static(k)) if words.contains(&k)))
     }
 
     fn annotations(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while self.at("@") && self.peek().0 != "interface" {
             v.push(self.annotation()?);
         }
@@ -597,7 +602,7 @@ impl<'a> Java<'a> {
             let name = p.qualified()?;
             let mut args = None;
             if p.eat("(") {
-                let mut v = Vec::new();
+                let mut v = p.c.ast.list();
                 while !p.at(")") {
                     let es = p.start();
                     v.push(if p.is_name() && p.peek().0 == "=" {
@@ -633,7 +638,7 @@ impl<'a> Java<'a> {
         self.nest(|p| {
             let s = p.start();
             p.expect("{")?;
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at("}") && !p.at(",") {
                 v.push(f(p)?);
                 if !p.eat(",") {
@@ -702,8 +707,8 @@ impl<'a> Java<'a> {
                 self.expect("(")?;
                 let params = self.params(false)?;
                 for p in &params {
-                    let modified = self.c.ast.raw_list(*p, "modifiers").iter().any(|m| self.c.ast.kind(*m) == K::Modifier);
-                    if modified || self.c.ast.raw(*p, "dimensions").is_some() || self.c.ast.kind(*p) != K::Parameter {
+                    let modified = self.c.ast.raw_list(*p, name!("modifiers")).iter().any(|m| self.c.ast.kind(*m) == K::Modifier);
+                    if modified || self.c.ast.raw(*p, name!("dimensions")).is_some() || self.c.ast.kind(*p) != K::Parameter {
                         let span = self.c.ast.span(*p);
                         self.report(span, "Record components are only a type and a name");
                     }
@@ -717,7 +722,7 @@ impl<'a> Java<'a> {
                 let ifs = if self.eat("implements") { self.comma(Self::ty)? } else { Vec::new() };
                 let bs = self.start();
                 self.expect("{")?;
-                let mut constants = Vec::new();
+                let mut constants = self.c.ast.list();
                 while self.is_name() || self.at("@") {
                     let cs = self.start();
                     let annotations = self.annotations()?;
@@ -768,7 +773,7 @@ impl<'a> Java<'a> {
     }
 
     fn members(&mut self, class: &str) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") && !self.is(Tk::Eof) && !self.c.gave_up {
             if self.eat(";") {
                 continue;
@@ -847,7 +852,7 @@ impl<'a> Java<'a> {
             }
             let d = self.declarators(false)?;
             for d in &d {
-                if self.body == Body::Interface && self.c.ast.raw_node(*d, "init").is_none() {
+                if self.body == Body::Interface && self.c.ast.raw_node(*d, name!("init")).is_none() {
                     let span = self.c.ast.span(*d);
                     self.report(span, "Interface constants need a value");
                 }
@@ -884,10 +889,10 @@ impl<'a> Java<'a> {
             // Exceptions are plain class names.
             let mut c = Some(t);
             while let Some(x) = c {
-                if p.c.ast.kind(x) != K::ClassType || p.c.ast.raw(x, "typeArguments").is_some() {
+                if p.c.ast.kind(x) != K::ClassType || p.c.ast.raw(x, name!("typeArguments")).is_some() {
                     return Err(Box::new(Diagnostic { message: "Expected an exception class".into(), span: p.c.ast.span(t) }));
                 }
-                c = p.c.ast.raw_node(x, "scope");
+                c = p.c.ast.raw_node(x, name!("scope"));
             }
             Ok(t)
         })
@@ -924,7 +929,7 @@ impl<'a> Java<'a> {
 
     /// Formal parameters after `(`, through `)`.
     fn params(&mut self, lambda: bool) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         let mut inferred = 0;
         while !self.at(")") || !v.is_empty() {
             let s = self.start();
@@ -981,7 +986,7 @@ impl<'a> Java<'a> {
     // ---- types --------------------------------------------------------------------
 
     fn type_params(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         if !self.eat("<") {
             return Ok(v);
         }
@@ -989,7 +994,7 @@ impl<'a> Java<'a> {
             let s = self.start();
             let annotations = self.annotations()?;
             let name = self.type_name()?;
-            let mut bounds = Vec::new();
+            let mut bounds = self.c.ast.list();
             if self.eat("extends") {
                 bounds.push(self.ty()?);
                 while self.eat("&") {
@@ -1008,7 +1013,7 @@ impl<'a> Java<'a> {
 
     fn type_args(&mut self) -> R<Vec<NodeId>> {
         self.expect("<")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_gt() {
             v.push(self.nest(|p| {
                 let s = p.start();
@@ -1111,7 +1116,7 @@ impl<'a> Java<'a> {
     }
 
     fn block_items(&mut self) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_any(&["}", "case"]) && !self.is(Tk::Eof) && !self.c.gave_up {
             if self.at("default") && matches!(self.peek().0, ":" | "->") {
                 break;
@@ -1187,7 +1192,7 @@ impl<'a> Java<'a> {
         let var = self.at("var");
         let ty = self.ty()?;
         let d = self.declarators(true)?;
-        if var && (d.len() > 1 || self.c.ast.kind(ty) == K::ArrayType || self.c.ast.raw(d[0], "dimensions").is_some()) {
+        if var && (d.len() > 1 || self.c.ast.kind(ty) == K::ArrayType || self.c.ast.raw(d[0], name!("dimensions")).is_some()) {
             return Err(Box::new(Diagnostic { message: "`var` declares one variable, without `[]`".into(), span: self.c.ast.span(ty) }));
         }
         Ok(node!(self, LocalVariableDeclaration, s, { modifiers: m, varType: ty, declarators: d }))
@@ -1317,7 +1322,7 @@ impl<'a> Java<'a> {
         self.bump();
         self.expect("(")?;
         let is = self.start();
-        let mut init = Vec::new();
+        let mut init = self.c.ast.list();
         if !self.at(";") {
             let m = self.modifiers()?;
             if !m.is_empty() || self.is_local_var() {
@@ -1355,7 +1360,7 @@ impl<'a> Java<'a> {
     fn try_statement(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        let mut resources = Vec::new();
+        let mut resources = self.c.ast.list();
         if self.eat("(") {
             while !self.at(")") {
                 let rs = self.start();
@@ -1379,7 +1384,7 @@ impl<'a> Java<'a> {
             self.expect(")")?;
         }
         let block = self.block()?;
-        let mut handlers = Vec::new();
+        let mut handlers = self.c.ast.list();
         while self.at("catch") {
             let cs = self.start();
             self.bump();
@@ -1389,7 +1394,7 @@ impl<'a> Java<'a> {
             let ts = self.start();
             let mut ty = self.ty()?;
             if self.at("|") {
-                let mut v = vec![ty];
+                let mut v = self.c.ast.list_of(ty);
                 while self.eat("|") {
                     v.push(self.ty()?);
                 }
@@ -1425,10 +1430,10 @@ impl<'a> Java<'a> {
     fn switch_rest(&mut self, statement: bool) -> R<(NodeId, Vec<NodeId>)> {
         let subject = self.paren_expr()?;
         self.expect("{")?;
-        let mut cases = Vec::new();
+        let mut cases = self.c.ast.list();
         while !self.at("}") {
             let s = self.start();
-            let mut labels = Vec::new();
+            let mut labels = self.c.ast.list();
             let mut guard = None;
             let is_default = self.eat("default");
             if !is_default {
@@ -1538,7 +1543,7 @@ impl<'a> Java<'a> {
         if self.no_lambda {
             return Ok(None);
         }
-        let mut params = Vec::new();
+        let mut params = self.c.ast.list();
         if self.is_name() {
             if self.peek().0 != "->" {
                 return Ok(None);
@@ -1671,7 +1676,7 @@ impl<'a> Java<'a> {
             let mut ty = p.ty()?;
             let primitive = p.c.ast.kind(ty) == K::PrimitiveType;
             if p.at("&") {
-                let mut v = vec![ty];
+                let mut v = p.c.ast.list_of(ty);
                 while p.eat("&") {
                     v.push(p.ty()?);
                 }
@@ -1914,7 +1919,7 @@ impl<'a> Java<'a> {
         let annotations = self.annotations()?;
         let ty = self.scalar_type(ts, annotations, true)?;
         if self.at("[") || self.at("@") {
-            let (mut dims, mut extra) = (Vec::new(), 0);
+            let (mut dims, mut extra) = (self.c.ast.list(), 0);
             loop {
                 let m = self.c.mark();
                 self.annotations()?;
@@ -1946,6 +1951,9 @@ impl<'a> Java<'a> {
     fn number_lit(&mut self) -> R<NodeId> {
         let t = self.bump();
         let raw = Span::new(t.start, t.end);
+        if let Some(v) = small_int(self.c.slice(t.start, t.end)) {
+            return Ok(node!(self, Literal, t.start, { kind: "int", value: v, raw: raw }));
+        }
         let text = self.c.slice(t.start, t.end).replace('_', "").to_ascii_lowercase();
         let hex = text.starts_with("0x");
         let float = text.contains('.')

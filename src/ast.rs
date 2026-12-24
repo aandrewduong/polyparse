@@ -29,6 +29,8 @@ impl fmt::Debug for Span {
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub struct NodeId(pub(crate) u32);
 
+const STATIC_SLOTS: usize = 61;
+
 const NONE: u32 = u32::MAX;
 
 /// A property name, as an index into [`FIELDS`].
@@ -115,6 +117,10 @@ pub struct Ast<'a> {
     strings: String,
     /// Fixed strings such as operators, each once.
     statics: Vec<&'static str>,
+    /// Emptied lists, to be filled again without allocating.
+    spare: Vec<Vec<NodeId>>,
+    /// Address, length and index in `statics` of recently used ones.
+    static_slots: [(usize, usize, u32); STATIC_SLOTS],
     root: NodeId,
 }
 
@@ -131,7 +137,28 @@ impl<'a> Ast<'a> {
             lists: Vec::with_capacity(n / 16),
             strings: String::new(),
             statics: Vec::new(),
+            spare: Vec::new(),
+            static_slots: [(0, 0, 0); STATIC_SLOTS],
             root: NodeId(0),
+        }
+    }
+
+    /// An empty list, reusing the memory of one that is already in the tree.
+    #[inline]
+    pub(crate) fn list(&mut self) -> Vec<NodeId> {
+        self.spare.pop().unwrap_or_default()
+    }
+    #[inline]
+    pub(crate) fn list_of(&mut self, first: NodeId) -> Vec<NodeId> {
+        let mut v = self.list();
+        v.push(first);
+        v
+    }
+    #[inline]
+    pub(crate) fn recycle(&mut self, mut v: Vec<NodeId>) {
+        if (1..=1024).contains(&v.capacity()) && self.spare.len() < 32 {
+            v.clear();
+            self.spare.push(v);
         }
     }
 
@@ -162,11 +189,18 @@ impl<'a> Ast<'a> {
             Raw::Bool(v) => (Tag::Bool, u32::from(v), 0),
             Raw::Num(v) => (Tag::Num, v.to_bits() as u32, (v.to_bits() >> 32) as u32),
             Raw::Static(v) => {
+                // The same few literals come up again and again: remember them by address.
+                let slot = (v.as_ptr() as usize ^ v.len()) % STATIC_SLOTS;
+                let (address, len, i) = self.static_slots[slot];
+                if address == v.as_ptr() as usize && len == v.len() {
+                    return Prop { field, tag: Tag::Static, a: i, b: 0 };
+                }
                 let i = self.statics.iter().position(|s| *s == v).unwrap_or_else(|| {
                     self.statics.push(v);
                     self.statics.len() - 1
-                });
-                (Tag::Static, i as u32, 0)
+                }) as u32;
+                self.static_slots[slot] = (v.as_ptr() as usize, v.len(), i);
+                (Tag::Static, i, 0)
             }
             Raw::Text(v) => (Tag::Text, v.start, v.end),
             Raw::Owned(a, b) => (Tag::Owned, a, b),
@@ -222,26 +256,25 @@ impl<'a> Ast<'a> {
     pub(crate) fn set_span(&mut self, id: NodeId, s: Span) {
         self.nodes[id.0 as usize].span = s;
     }
-    pub(crate) fn raw(&self, id: NodeId, name: &str) -> Option<Raw> {
-        self.props(id).iter().find(|p| p.field.name() == name).map(|p| self.unpack(*p))
+    pub(crate) fn raw(&self, id: NodeId, field: Field) -> Option<Raw> {
+        self.props(id).iter().find(|p| p.field == field).map(|p| self.unpack(*p))
     }
-    pub(crate) fn raw_node(&self, id: NodeId, name: &str) -> Option<NodeId> {
-        match self.raw(id, name) {
+    pub(crate) fn raw_node(&self, id: NodeId, field: Field) -> Option<NodeId> {
+        match self.raw(id, field) {
             Some(Raw::Node(n)) => Some(n),
             _ => None,
         }
     }
-    pub(crate) fn raw_list(&self, id: NodeId, name: &str) -> Vec<NodeId> {
-        match self.raw(id, name) {
+    pub(crate) fn raw_list(&self, id: NodeId, field: Field) -> Vec<NodeId> {
+        match self.raw(id, field) {
             Some(Raw::List(s, l)) => self.lists[s as usize..(s + l) as usize].iter().filter(|&&x| x != NONE).map(|&x| NodeId(x)).collect(),
             _ => Vec::new(),
         }
     }
-    pub(crate) fn set(&mut self, id: NodeId, name: &str, v: Raw) {
+    pub(crate) fn set(&mut self, id: NodeId, field: Field, v: Raw) {
         let n = self.nodes[id.0 as usize];
         for i in n.props as usize..n.props as usize + n.len as usize {
-            let field = self.props[i].field;
-            if field.name() == name {
+            if self.props[i].field == field {
                 self.props[i] = self.pack(field, v);
             }
         }
@@ -265,6 +298,10 @@ impl<'a> Ast<'a> {
     /// The root node.
     pub fn root(&self) -> Node<'_, 'a> {
         self.node(self.root)
+    }
+    /// Nodes of some kinds, in no particular order. Much cheaper than walking the tree.
+    pub(crate) fn of_kinds(&self, wanted: fn(Kind) -> bool) -> impl Iterator<Item = Node<'_, 'a>> {
+        self.nodes.iter().enumerate().filter(move |(_, n)| wanted(n.kind)).map(|(i, _)| self.node(NodeId(i as u32)))
     }
     /// Looks a node up by id.
     pub fn node(&self, id: NodeId) -> Node<'_, 'a> {
@@ -384,7 +421,8 @@ impl<'t, 'a> Node<'t, 'a> {
         ast.props(self.id).iter().filter(|p| p.tag != Tag::Skip).map(move |p| (p.field.name(), ast.view(ast.unpack(*p))))
     }
     pub fn get(&self, field: &str) -> Option<Value<'t, 'a>> {
-        self.ast.raw(self.id, field).filter(|r| !matches!(r, Raw::Skip)).map(|r| self.ast.view(r))
+        let p = self.ast.props(self.id).iter().find(|p| p.field.name() == field && p.tag != Tag::Skip)?;
+        Some(self.ast.view(self.ast.unpack(*p)))
     }
     /// The child node stored under `field`.
     pub fn child(&self, field: &str) -> Option<Node<'t, 'a>> {
@@ -509,7 +547,9 @@ impl IntoRaw for Vec<NodeId> {
     fn into_raw(self, ast: &mut Ast<'_>) -> Raw {
         let s = ast.lists.len() as u32;
         ast.lists.extend(self.iter().map(|n| n.0));
-        Raw::List(s, self.len() as u32)
+        let len = self.len() as u32;
+        ast.recycle(self);
+        Raw::List(s, len)
     }
 }
 impl IntoRaw for Vec<Option<NodeId>> {

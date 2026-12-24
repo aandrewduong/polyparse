@@ -27,7 +27,7 @@ Or try it from the command line, in a clone of this repository:
 
 ```sh
 cargo run --release -- file.py        # print the tree as JSON
-cargo run --release -- --check src    # check a folder for syntax errors
+cargo run --release -- --check src    # check a folder for syntax errors, using every processor
 ```
 
 <img alt="polyparse and each language's native parser: parse time, CPU time and peak memory" src="benchmark.png">
@@ -37,6 +37,8 @@ cargo run --release -- --check src    # check a folder for syntax errors
 Each native parser ran alone on the same files as polyparse, on a Ryzen 9 5900X under Windows 11. Times are scaled
 from the measured speed to 10 MB of source, and take the best of several runs. When reading the chart:
 
+- polyparse parses each file on one thread, as the library does. Only the command-line tool works on several files at
+  once.
 - CPU time for javac includes the JVM's compiler and garbage collector threads.
 - CPU time and memory for tsc include binding, a small step after parsing.
 - CPython's figures include building a Python object for every node.

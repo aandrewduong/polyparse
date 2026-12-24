@@ -68,7 +68,7 @@ impl<'a> Js<'a> {
             Tk::Special => !self.text().starts_with('#'),
             Tk::Word => {
                 let t = self.text();
-                !is_reserved(t) && !(t == "await" && self.in_async) && !(t == "yield" && self.in_gen)
+                !self.c.tok.keyword && !(t == "await" && self.in_async) && !(t == "yield" && self.in_gen)
             }
             _ => false,
         }

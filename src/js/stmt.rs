@@ -1,5 +1,5 @@
 use super::*;
-use crate::ast::{NodeId, Opt, Raw};
+use crate::ast::{Field, NodeId, Opt, Raw};
 use crate::kind::Kind as K;
 
 impl<'a> Js<'a> {
@@ -14,7 +14,7 @@ impl<'a> Js<'a> {
 
     /// Statements up to `}` or the end of input, resynchronising after errors.
     fn statements(&mut self, top: bool) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         let mut directives = true;
         let mut ambient_reported = false;
         while !self.is(Tk::Eof) && !self.c.gave_up {
@@ -84,7 +84,7 @@ impl<'a> Js<'a> {
     }
 
     fn directive(&mut self, n: NodeId) {
-        let Some(e) = self.c.ast.raw_node(n, "expression") else { return };
+        let Some(e) = self.c.ast.raw_node(n, name!("expression")) else { return };
         if self.c.ast.kind(n) == K::ExpressionStatement && self.c.ast.kind(e) == K::Literal {
             let sp = self.c.ast.span(e);
             if sp.start == self.c.ast.span(n).start {
@@ -175,13 +175,13 @@ impl<'a> Js<'a> {
         let n = self.statement()?;
         let bad = match self.c.ast.kind(n) {
             K::ClassDeclaration => true,
-            K::VariableDeclaration => !matches!(self.c.ast.raw(n, "kind"), Some(Raw::Static("var"))),
+            K::VariableDeclaration => !matches!(self.c.ast.raw(n, name!("kind")), Some(Raw::Static("var"))),
             // Outside strict mode, browsers allow plain functions after `if` and labels.
             K::FunctionDeclaration => {
                 !function
                     || (self.module && !self.ts)
-                    || matches!(self.c.ast.raw(n, "async"), Some(Raw::Bool(true)))
-                    || matches!(self.c.ast.raw(n, "generator"), Some(Raw::Bool(true)))
+                    || matches!(self.c.ast.raw(n, name!("async")), Some(Raw::Bool(true)))
+                    || matches!(self.c.ast.raw(n, name!("generator")), Some(Raw::Bool(true)))
             }
             _ => false,
         };
@@ -372,8 +372,8 @@ impl<'a> Js<'a> {
     /// `const` and destructuring need a value.
     fn initialised(&mut self, kind: &str, list: &[NodeId]) {
         for &d in list {
-            let pattern = self.c.ast.raw_node(d, "id").is_some_and(|i| self.c.ast.kind(i) != K::Identifier);
-            if (kind == "const" || pattern) && self.c.ast.raw_node(d, "init").is_none() {
+            let pattern = self.c.ast.raw_node(d, name!("id")).is_some_and(|i| self.c.ast.kind(i) != K::Identifier);
+            if (kind == "const" || pattern) && self.c.ast.raw_node(d, name!("init")).is_none() {
                 let sp = self.c.ast.span(d);
                 self.report(sp, if pattern { "Destructuring needs a value" } else { "`const` declarations must be initialised" });
             }
@@ -381,7 +381,7 @@ impl<'a> Js<'a> {
     }
 
     fn declarators(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             let s = self.start();
             let id = self.pattern()?;
@@ -441,14 +441,14 @@ impl<'a> Js<'a> {
                     self.cover.truncate(cover);
                     self.to_pattern(left)?;
                 } else {
-                    let list = self.c.ast.raw_list(left, "declarations");
+                    let list = self.c.ast.raw_list(left, name!("declarations"));
                     if list.len() != 1 {
                         return self.fail("Only one variable can be declared in this loop");
                     }
                     // `for (var a = 1 in b)` is allowed outside strict mode, for old websites.
-                    let plain = self.c.ast.raw_node(list[0], "id").is_some_and(|i| self.c.ast.kind(i) == K::Identifier);
-                    let old = !of && !self.module && plain && matches!(self.c.ast.raw(left, "kind"), Some(Raw::Static("var")));
-                    if !old && self.c.ast.raw_node(list[0], "init").is_some() {
+                    let plain = self.c.ast.raw_node(list[0], name!("id")).is_some_and(|i| self.c.ast.kind(i) == K::Identifier);
+                    let old = !of && !self.module && plain && matches!(self.c.ast.raw(left, name!("kind")), Some(Raw::Static("var")));
+                    if !old && self.c.ast.raw_node(list[0], name!("init")).is_some() {
                         let span = self.c.ast.span(list[0]);
                         self.report(span, "The variable of this loop cannot have an initial value");
                     }
@@ -465,8 +465,8 @@ impl<'a> Js<'a> {
             }
         }
         if let (true, Some(d)) = (is_decl, init) {
-            let list = self.c.ast.raw_list(d, "declarations");
-            let constant = matches!(self.c.ast.raw(d, "kind"), Some(Raw::Static("const")));
+            let list = self.c.ast.raw_list(d, name!("declarations"));
+            let constant = matches!(self.c.ast.raw(d, name!("kind")), Some(Raw::Static("const")));
             self.initialised(if constant { "const" } else { "" }, &list);
         }
         self.expect(";")?;
@@ -507,7 +507,7 @@ impl<'a> Js<'a> {
         self.bump();
         let disc = self.paren_expr()?;
         self.expect("{")?;
-        let mut cases = Vec::new();
+        let mut cases = self.c.ast.list();
         let mut default = false;
         while !self.at("}") {
             let cs = self.start();
@@ -523,7 +523,7 @@ impl<'a> Js<'a> {
                 Some(self.expr()?)
             };
             self.expect(":")?;
-            let mut body = Vec::new();
+            let mut body = self.c.ast.list();
             while !self.at_any(&["case", "default", "}"]) {
                 body.push(self.statement()?);
             }
@@ -562,7 +562,7 @@ impl<'a> Js<'a> {
             return Ok(node!(self, ArrayPattern, s, { elements: v }));
         }
         if self.eat("{") {
-            let mut v = Vec::new();
+            let mut v = self.c.ast.list();
             while !self.at("}") {
                 if self.at("...") {
                     if matches!(self.peek().0, "{" | "[") {
@@ -629,7 +629,7 @@ impl<'a> Js<'a> {
     /// A parenthesised formal parameter list.
     pub(super) fn params(&mut self) -> R<Vec<NodeId>> {
         self.expect("(")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at(")") {
             let p = self.param()?;
             v.push(p);
@@ -755,7 +755,7 @@ impl<'a> Js<'a> {
 
     /// Getters take nothing and setters one value.
     pub(super) fn accessor_params(&mut self, kind: &str, function: NodeId) -> R<()> {
-        let list = self.c.ast.raw_list(function, "params");
+        let list = self.c.ast.raw_list(function, name!("params"));
         let ok = match kind {
             "get" => list.is_empty(),
             "set" => list.len() == 1 && self.c.ast.kind(list[0]) != K::RestElement,
@@ -771,7 +771,7 @@ impl<'a> Js<'a> {
     // ---- classes -----------------------------------------------------------
 
     pub(super) fn decorators(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while self.at("@") {
             let s = self.start();
             self.bump();
@@ -792,16 +792,16 @@ impl<'a> Js<'a> {
 
     /// `a.b.c` or `a.b.c(...)`.
     fn is_decorator(&self, e: NodeId) -> bool {
-        let child = |n: NodeId, f: &str| self.c.ast.raw_node(n, f);
+        let child = |n: NodeId, f: Field| self.c.ast.raw_node(n, f);
         let mut n = match self.c.ast.kind(e) {
-            K::CallExpression => child(e, "callee"),
+            K::CallExpression => child(e, name!("callee")),
             _ => Some(e),
         };
         while let Some(x) = n {
             n = match self.c.ast.kind(x) {
                 K::Identifier => return true,
-                K::MemberExpression if matches!(self.c.ast.raw(x, "computed"), Some(Raw::Bool(false))) => child(x, "object"),
-                K::TSNonNullExpression | K::TSInstantiationExpression => child(x, "expression"),
+                K::MemberExpression if matches!(self.c.ast.raw(x, name!("computed")), Some(Raw::Bool(false))) => child(x, name!("object")),
+                K::TSNonNullExpression | K::TSInstantiationExpression => child(x, name!("expression")),
                 _ => return false,
             };
         }
@@ -811,7 +811,7 @@ impl<'a> Js<'a> {
     /// Only `export default` may leave out a class declaration's name.
     pub(super) fn named_class(&mut self, s: u32, decorators: Vec<NodeId>, is_abstract: bool, declare: bool) -> R<NodeId> {
         let c = self.class(s, decorators, true, is_abstract, declare)?;
-        if self.c.ast.raw_node(c, "id").is_none() {
+        if self.c.ast.raw_node(c, name!("id")).is_none() {
             return Err(Box::new(Diagnostic { message: "Class declarations need a name".into(), span: self.c.ast.span(c) }));
         }
         Ok(c)
@@ -828,8 +828,8 @@ impl<'a> Js<'a> {
             self.no_type_args = saved;
             let mut e = e?;
             if self.c.ast.kind(e) == K::TSInstantiationExpression {
-                sup_args = self.c.ast.raw_node(e, "typeArguments");
-                e = self.c.ast.raw_node(e, "expression").unwrap();
+                sup_args = self.c.ast.raw_node(e, name!("typeArguments"));
+                e = self.c.ast.raw_node(e, name!("expression")).unwrap();
             } else if self.ts && self.at_lt() {
                 sup_args = Some(self.type_args()?);
             }
@@ -841,7 +841,7 @@ impl<'a> Js<'a> {
         let ambient = self.ambient || declare;
         let saved = std::mem::replace(&mut self.ambient, ambient);
         let members = self.bracketed(|p| {
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at("}") && !p.is(Tk::Eof) {
                 if p.eat(";") {
                     continue;
@@ -1002,7 +1002,7 @@ impl<'a> Js<'a> {
     }
 
     fn attributes(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         if self.at("with") || (self.at("assert") && !self.c.tok.nl) {
             self.bump();
             self.expect("{")?;
@@ -1073,7 +1073,7 @@ impl<'a> Js<'a> {
                 kind = "type";
             }
         }
-        let mut specs = Vec::new();
+        let mut specs = self.c.ast.list();
         if self.is_ident() {
             let is = self.start();
             let local = self.ident()?;
@@ -1215,7 +1215,7 @@ impl<'a> Js<'a> {
                 exportKind: kind, exported: exported, source: source, attributes: attributes }));
         }
         if self.eat("{") {
-            let mut specs = Vec::new();
+            let mut specs = self.c.ast.list();
             let mut needs_source = None;
             while !self.at("}") {
                 let es = self.start();
@@ -1232,7 +1232,7 @@ impl<'a> Js<'a> {
                 }
             }
             self.expect("}")?;
-            let (mut source, mut attributes) = (None, Vec::new());
+            let (mut source, mut attributes) = (None, self.c.ast.list());
             if self.eat("from") {
                 source = Some(self.string_lit()?);
                 attributes = self.attributes()?;

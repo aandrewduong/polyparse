@@ -88,10 +88,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
     p.c
 }
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 32] = operators([
     "**=", "<=>", "===", "...", "<<=", ">>=", "&&=", "||=", "**", "==", "!=", ">=", "<=", "&&", "||", "=~", "!~", "..", "::", "<<", ">>",
     "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "=>", "->", "&.",
-];
+]);
 
 /// Operators that can name a method, longest first.
 const OP_NAMES: &[&str] = &[
@@ -214,7 +214,8 @@ impl<'a> Rb<'a> {
     // ---- lexer --------------------------------------------------------------------
 
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl }
+        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
     fn bad(&mut self, s: usize, nl: bool, msg: &'static str) -> Token {
@@ -263,7 +264,7 @@ impl<'a> Rb<'a> {
         let kind = match self.c.byte(0) {
             0 | 4 | 26 if b.is_empty() || b[0] != 0 || self.c.pos >= self.c.src.len() => {
                 self.c.pos = self.c.src.len();
-                return Token { kind: Tk::Eof, start: s as u32, end: s as u32, nl };
+                return Token { kind: Tk::Eof, start: s as u32, end: s as u32, nl, keyword: false };
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' | 0x80.. => {
                 self.c.eat_word();
@@ -319,8 +320,7 @@ impl<'a> Rb<'a> {
             }
             b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.' | b':' | b'?' | b'~' | b'=' | b'!' | b'<' | b'>' | b'+' | b'-'
             | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' => {
-                let long = b.get(1).is_some_and(|c| b"=*<>&|.:~".contains(c));
-                self.c.pos += if long { PUNCT.iter().find(|p| b.starts_with(p.as_bytes())).map_or(1, |p| p.len()) } else { 1 };
+                self.c.pos += operator_len(b, &PUNCT);
                 Tk::Punct
             }
             _ => {
@@ -467,7 +467,7 @@ impl<'a> Rb<'a> {
     }
 
     fn is_name(&self) -> bool {
-        self.is(Tk::Word) && !is_keyword(self.text())
+        self.is(Tk::Word) && !self.c.tok.keyword
     }
 
     /// `name:` as in keyword arguments, but not `A::B`.
@@ -484,7 +484,7 @@ impl<'a> Rb<'a> {
     // ---- statements ---------------------------------------------------------------------
 
     fn program(&mut self) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             v.extend(self.statements());
             if self.is(Tk::Eof) || self.c.gave_up {
@@ -506,7 +506,7 @@ impl<'a> Rb<'a> {
     }
 
     fn statements(&mut self) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.c.gave_up {
             if self.eat(";") {
                 continue;
@@ -668,9 +668,9 @@ impl<'a> Rb<'a> {
             K::LocalVariable | K::InstanceVariable | K::ClassVariable | K::Constant | K::ConstantPath | K::Index => true,
             // Only `foo` and `a.foo`, without arguments or a block.
             K::MethodCall => {
-                ast.raw(id, "arguments").is_none()
-                    && ast.raw(id, "block").is_none()
-                    && matches!(ast.raw(id, "name"), Some(Raw::Text(n)) if !self.c.slice(n.start, n.end).ends_with(['?', '!']))
+                ast.raw(id, name!("arguments")).is_none()
+                    && ast.raw(id, name!("block")).is_none()
+                    && matches!(ast.raw(id, name!("name")), Some(Raw::Text(n)) if !self.c.slice(n.start, n.end).ends_with(['?', '!']))
             }
             _ => false,
         }
@@ -684,8 +684,8 @@ impl<'a> Rb<'a> {
         if !self.is_target(id) {
             return Err(Box::new(Diagnostic { message: "Cannot assign to this expression".into(), span: self.c.ast.span(id) }));
         }
-        if self.c.ast.kind(id) == K::MethodCall && self.c.ast.raw_node(id, "receiver").is_none() {
-            if let Some(Raw::Text(n)) = self.c.ast.raw(id, "name") {
+        if self.c.ast.kind(id) == K::MethodCall && self.c.ast.raw_node(id, name!("receiver")).is_none() {
+            if let Some(Raw::Text(n)) = self.c.ast.raw(id, name!("name")) {
                 self.declare(self.c.slice(n.start, n.end));
                 return Ok(self.c.ast.push(K::LocalVariable, n.start, n.end, &[(name!("name"), Raw::Text(n))]));
             }
@@ -729,7 +729,7 @@ impl<'a> Rb<'a> {
     }
 
     fn targets_after(&mut self, first: NodeId, close: &str) -> R<Vec<NodeId>> {
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat(",") {
             let splat = v.iter().any(|t| self.c.ast.kind(*t) == K::Splat);
             if splat && (self.at(close) || self.at("*")) {
@@ -757,11 +757,11 @@ impl<'a> Rb<'a> {
         // `(a, b) = c` is `a, b = c`, unless a comma follows the parentheses.
         if let [only] = targets[..] {
             if self.c.ast.kind(only) == K::MultiTarget && self.c.ast.span(only).end == self.c.prev_end {
-                targets = self.c.ast.raw_list(only, "targets");
+                targets = self.c.ast.raw_list(only, name!("targets"));
             }
         }
         for t in &targets {
-            if matches!(self.c.ast.raw(*t, "safe"), Some(Raw::Bool(true))) {
+            if matches!(self.c.ast.raw(*t, name!("safe")), Some(Raw::Bool(true))) {
                 return Err(Box::new(Diagnostic { message: "`&.` cannot be used here".into(), span: self.c.ast.span(*t) }));
             }
         }
@@ -931,10 +931,10 @@ impl<'a> Rb<'a> {
                 let ns = self.start();
                 let n = self.primary()?;
                 if sign == "+" || !self.op("**") {
-                    if let Some(Raw::Num(v)) = self.c.ast.raw(n, "value") {
-                        self.c.ast.set(n, "value", Raw::Num(if sign == "-" { -v } else { v }));
+                    if let Some(Raw::Num(v)) = self.c.ast.raw(n, name!("value")) {
+                        self.c.ast.set(n, name!("value"), Raw::Num(if sign == "-" { -v } else { v }));
                     }
-                    self.c.ast.set(n, "raw", Raw::Text(Span::new(s, self.c.prev_end)));
+                    self.c.ast.set(n, name!("raw"), Raw::Text(Span::new(s, self.c.prev_end)));
                     self.c.ast.set_span(n, Span::new(s, self.c.prev_end));
                     return self.postfix(s, n, command);
                 }
@@ -1071,8 +1071,8 @@ impl<'a> Rb<'a> {
 
     /// Call arguments. Bare `k: v` pairs are gathered into a brace-less hash.
     fn arg_list(&mut self, close: Option<&str>, commands: bool) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
-        let mut pairs = Vec::new();
+        let mut v = self.c.ast.list();
+        let mut pairs = self.c.ast.list();
         let mut pairs_start = 0;
         loop {
             if close.is_some_and(|c| self.at(c)) {
@@ -1215,7 +1215,7 @@ impl<'a> Rb<'a> {
         let list = self.params("|");
         self.no_pipe = saved;
         let list = list?;
-        let mut locals = Vec::new();
+        let mut locals = self.c.ast.list();
         if self.eat(";") {
             while !self.at("|") {
                 let ls = self.start();
@@ -1242,7 +1242,7 @@ impl<'a> Rb<'a> {
 
     /// Formal parameters up to `close` (not consumed).
     fn params(&mut self, close: &str) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         let mut last = 0;
         loop {
             if self.at(close) || self.at(";") || (close.is_empty() && self.c.tok.nl && v.is_empty()) {
@@ -1316,8 +1316,8 @@ impl<'a> Rb<'a> {
         let mut seen: Vec<&str> = Vec::new();
         let mut todo: Vec<NodeId> = locals.iter().chain(parameters.iter().rev()).copied().collect();
         while let Some(n) = todo.pop() {
-            todo.extend(self.c.ast.raw_list(n, "parameters").into_iter().rev());
-            let Some(Raw::Text(t)) = self.c.ast.raw(n, "name") else { continue };
+            todo.extend(self.c.ast.raw_list(n, name!("parameters")).into_iter().rev());
+            let Some(Raw::Text(t)) = self.c.ast.raw(n, name!("name")) else { continue };
             let name = self.c.slice(t.start, t.end);
             if name.starts_with('_') {
                 continue;
@@ -1333,7 +1333,7 @@ impl<'a> Rb<'a> {
         self.nest(|p| {
             let s = p.start();
             p.expect("(")?;
-            let mut v = Vec::new();
+            let mut v = p.c.ast.list();
             while !p.at(")") {
                 let ps = p.start();
                 v.push(if p.at("(") {
@@ -1513,7 +1513,7 @@ impl<'a> Rb<'a> {
                 })
             }
             Tk::Punct => self.punct_primary(),
-            Tk::Word if is_keyword(self.text()) => self.keyword(),
+            Tk::Word if self.c.tok.keyword => self.keyword(),
             Tk::Word => self.identifier(),
             _ => self.fail(format!("Expected an expression but found {}", self.found())),
         }
@@ -1567,7 +1567,7 @@ impl<'a> Rb<'a> {
             "{" => {
                 self.bump();
                 let v = self.fresh(|p| {
-                    let mut v = Vec::new();
+                    let mut v = p.c.ast.list();
                     while !p.at("}") {
                         let ps = p.start();
                         v.push(match p.pair()? {
@@ -1636,7 +1636,7 @@ impl<'a> Rb<'a> {
                 let mut params = None;
                 if p.eat("(") {
                     let list = p.params(")")?;
-                    let mut locals = Vec::new();
+                    let mut locals = p.c.ast.list();
                     if p.eat(";") {
                         while !p.at(")") {
                             let ls = p.start();
@@ -1672,6 +1672,9 @@ impl<'a> Rb<'a> {
     fn number_literal(&mut self) -> R<NodeId> {
         let t = self.bump();
         let raw = Span::new(t.start, t.end);
+        if let Some(v) = small_int(self.c.slice(t.start, t.end)) {
+            return Ok(node!(self, Integer, t.start, { value: v, raw: raw }));
+        }
         let text = self.c.slice(t.start, t.end).replace('_', "").to_ascii_lowercase();
         let (radix, skip) = match text.get(..2) {
             Some("0x") => (16, 2),
@@ -1710,7 +1713,7 @@ impl<'a> Rb<'a> {
 
     /// Reads text and interpolations from `c.pos` through the closing delimiter.
     fn scan(&mut self, b: Body) -> R<Vec<NodeId>> {
-        let mut parts = Vec::new();
+        let mut parts = self.c.ast.list();
         let mut from = self.c.pos;
         let mut depth = 0;
         let mut line_start = b.close == 0;
@@ -1828,7 +1831,7 @@ impl<'a> Rb<'a> {
     fn plain(&self, parts: &[NodeId]) -> Option<Raw> {
         match parts {
             [] => Some(Raw::Static("")),
-            [p] if self.c.ast.kind(*p) == K::String => self.c.ast.raw(*p, "value"),
+            [p] if self.c.ast.kind(*p) == K::String => self.c.ast.raw(*p, name!("value")),
             _ => None,
         }
     }
@@ -1865,7 +1868,7 @@ impl<'a> Rb<'a> {
         if self.c.ast.kind(first) == K::ShellCommand || !self.is(Tk::Str) || self.c.tok.nl || self.at("`") {
             return Ok(first);
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.is(Tk::Str) && !self.c.tok.nl && !self.at("`") {
             v.push(self.string_literal()?);
         }
@@ -1949,7 +1952,7 @@ impl<'a> Rb<'a> {
     /// `%w[a b]` and friends: finds each word, then scans it like a string.
     fn words(&mut self, s: u32, kind: u8, open: u8, close: u8) -> R<NodeId> {
         let interpolate = kind.is_ascii_uppercase();
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         let mut depth = 0;
         loop {
             while self.c.byte(0).is_ascii_whitespace() {
@@ -2274,12 +2277,12 @@ impl<'a> Rb<'a> {
         self.bump();
         let subject = if self.c.tok.nl || self.at_any(&[";", "when"]) { None } else { Some(self.statement()?) };
         while self.eat(";") {}
-        let mut clauses = Vec::new();
+        let mut clauses = self.c.ast.list();
         let matching = self.at("in");
         while self.at_any(&["when", "in"]) {
             let ws = self.start();
             if self.eat("when") {
-                let mut v = Vec::new();
+                let mut v = self.c.ast.list();
                 loop {
                     v.push(if self.at("*") { self.splat()? } else { self.arg()? });
                     if !self.eat(",") {
@@ -2325,11 +2328,11 @@ impl<'a> Rb<'a> {
     #[allow(clippy::type_complexity)]
     fn rescue_body(&mut self) -> R<(Vec<NodeId>, Vec<NodeId>, Option<Vec<NodeId>>, Option<Vec<NodeId>>)> {
         let body = self.statements();
-        let mut rescues = Vec::new();
+        let mut rescues = self.c.ast.list();
         while self.at("rescue") {
             let s = self.start();
             self.bump();
-            let mut exceptions = Vec::new();
+            let mut exceptions = self.c.ast.list();
             let mut reference = None;
             if !self.c.tok.nl && !self.at_any(&["=>", "then", ";"]) {
                 loop {
@@ -2537,7 +2540,7 @@ impl<'a> Rb<'a> {
         if !self.op(",") && self.c.ast.kind(first) != K::Splat {
             return Ok(first);
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.op(",") {
             self.bump();
             if self.c.tok.nl || self.at_any(&["then", "if", "unless", ";"]) {
@@ -2601,7 +2604,7 @@ impl<'a> Rb<'a> {
     }
 
     fn pattern_list(&mut self, close: &'static str) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at(close) {
             v.push(self.pattern_item()?);
             if !self.eat(",") {
@@ -2613,7 +2616,7 @@ impl<'a> Rb<'a> {
     }
 
     fn hash_pattern_items(&mut self, close: &'static str) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             if !close.is_empty() && self.at(close) {
                 break;

@@ -53,23 +53,29 @@ fn bindings(pattern: Node, out: &mut Vec<String>) {
 }
 
 impl ModuleRecord {
-    pub(crate) fn collect(ast: &Ast<'_>) -> Self {
+    pub(crate) fn collect(ast: &Ast<'_>, valid: bool) -> Self {
         let mut r = ModuleRecord::default();
         for n in ast.root().list("body") {
             r.statement(n);
         }
-        let src = ast.source();
-        if src.contains("import") {
-            for n in ast.root().descendants() {
-                match n.kind() {
-                    Kind::ImportExpression => r.dynamic_imports.extend(n.child("source").map(|s| s.span())),
-                    Kind::MetaProperty if n.text().starts_with("import") => {
-                        r.has_module_syntax = true;
-                        r.import_metas.push(n.span());
-                    }
-                    _ => {}
-                }
+        let wanted = |k| matches!(k, Kind::ImportExpression | Kind::MetaProperty);
+        let mut visit = |n: Node| {
+            if n.kind() == Kind::ImportExpression {
+                r.dynamic_imports.extend(n.child("source").map(|s| s.span()));
+            } else if n.text().starts_with("import") {
+                r.has_module_syntax = true;
+                r.import_metas.push(n.span());
             }
+        };
+        if valid {
+            ast.of_kinds(wanted).for_each(&mut visit);
+        } else {
+            // Statements given up on leave nodes behind that are not in the tree.
+            ast.root().descendants().filter(|n| wanted(n.kind())).for_each(&mut visit);
+        }
+        for spans in [&mut r.dynamic_imports, &mut r.import_metas] {
+            spans.sort_by_key(|s| s.start);
+            spans.dedup();
         }
         r
     }

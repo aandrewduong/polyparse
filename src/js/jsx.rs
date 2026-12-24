@@ -33,7 +33,7 @@ impl<'a> Js<'a> {
         }
         let name = self.jsx_name()?;
         let ta = if self.ts && self.at_lt() { Some(self.type_args()?) } else { None };
-        let mut attrs = Vec::new();
+        let mut attrs = self.c.ast.list();
         while !self.at("/") && !self.at_gt() {
             attrs.push(self.jsx_attribute()?);
         }
@@ -72,7 +72,7 @@ impl<'a> Js<'a> {
 
     /// Children up to (not including) the `<` of the closing tag.
     fn jsx_children(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             self.bump_jsx_child();
             let s = self.start();

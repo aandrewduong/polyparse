@@ -134,7 +134,7 @@ impl<'a> Js<'a> {
         let id = self.ident()?;
         let bs = self.start();
         self.expect("{")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") {
             let ms = self.start();
             let (key, computed) = self.prop_key()?;
@@ -151,7 +151,7 @@ impl<'a> Js<'a> {
 
     /// Comma-separated `Base<Args>` entries.
     pub(super) fn heritage(&mut self, interface: bool) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             let s = self.start();
             let mut e = self.name()?;
@@ -179,7 +179,7 @@ impl<'a> Js<'a> {
         }
         let s = self.start();
         self.bump();
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_gt() {
             let ps = self.start();
             let (mut is_const, mut is_in, mut is_out) = (false, false, false);
@@ -217,7 +217,7 @@ impl<'a> Js<'a> {
         let s = self.start();
         self.at_lt();
         self.expect("<")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_gt() {
             v.push(self.fresh_ty()?);
             if !self.eat(",") {
@@ -366,7 +366,7 @@ impl<'a> Js<'a> {
         if !self.at("|") {
             return Ok(if lead { node!(self, TSUnionType, s, { types: vec![first] }) } else { first });
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat("|") {
             v.push(self.intersection()?);
         }
@@ -380,7 +380,7 @@ impl<'a> Js<'a> {
         if !self.at("&") {
             return Ok(first);
         }
-        let mut v = vec![first];
+        let mut v = self.c.ast.list_of(first);
         while self.eat("&") {
             v.push(self.type_operator()?);
         }
@@ -460,7 +460,7 @@ impl<'a> Js<'a> {
                 Ok(node!(self, TSLiteralType, s, { literal: l }))
             }
             Tk::Template => {
-                let (mut quasis, mut types) = (Vec::new(), Vec::new());
+                let (mut quasis, mut types) = (self.c.ast.list(), self.c.ast.list());
                 loop {
                     let (q, last) = self.quasi(false)?;
                     quasis.push(q);
@@ -560,7 +560,7 @@ impl<'a> Js<'a> {
         if self.at("import") {
             return self.import_type();
         }
-        if is_reserved(self.text()) && !self.at("this") {
+        if self.c.tok.keyword && !self.at("this") {
             return self.fail(format!("Expected a type but found {}", self.found()));
         }
         let name = self.entity_name()?;
@@ -595,7 +595,7 @@ impl<'a> Js<'a> {
     fn tuple(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("]") {
             let es = self.start();
             let rest = self.eat("...");
@@ -704,7 +704,7 @@ impl<'a> Js<'a> {
     /// The braced members of an interface or object type.
     fn type_members(&mut self) -> R<Vec<NodeId>> {
         self.expect("{")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") {
             v.push(self.nest(Self::type_member)?);
         }

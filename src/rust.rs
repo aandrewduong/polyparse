@@ -32,10 +32,10 @@ pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
     p.c
 }
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 24] = operators([
     "<<=", ">>=", "...", "..=", "::", "->", "=>", "==", "!=", "<=", ">=", "&&", "||", "+=", "-=", "*=", "/=", "%=", "^=", "&=", "|=", "..",
     "<<", ">>",
-];
+]);
 
 fn is_keyword(t: &str) -> bool {
     matches!(
@@ -127,7 +127,8 @@ impl<'a> Rs<'a> {
     // ---- lexer -----------------------------------------------------------------
 
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl }
+        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
     fn bad(&mut self, s: usize, msg: &'static str) -> Token {
@@ -161,7 +162,10 @@ impl<'a> Rs<'a> {
                                 }
                             }
                             _ if self.c.pos >= self.c.src.len() => return self.bad(s, "Unterminated comment"),
-                            _ => self.c.pos += 1,
+                            _ => {
+                                self.c.pos += 1;
+                                self.c.eat_plain();
+                            }
                         }
                     }
                     self.c.comment(s, true);
@@ -220,7 +224,7 @@ impl<'a> Rs<'a> {
             }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b';' | b',' | b'.' | b'@' | b'#' | b'~' | b'?' | b':' | b'$' | b'=' | b'!' | b'<'
             | b'>' | b'-' | b'&' | b'|' | b'+' | b'*' | b'/' | b'^' | b'%' => {
-                self.c.pos += PUNCT.iter().find(|p| b.starts_with(p.as_bytes())).map_or(1, |p| p.len());
+                self.c.pos += operator_len(b, &PUNCT);
                 self.token(Tk::Punct, s, false)
             }
             _ => {
@@ -249,7 +253,10 @@ impl<'a> Rs<'a> {
                     self.c.eat_char();
                 }
                 b'"' => break,
-                _ => self.c.pos += 1,
+                _ => {
+                    self.c.pos += 1;
+                    self.c.eat_plain();
+                }
             }
         }
         self.c.pos += 1;
@@ -330,7 +337,7 @@ impl<'a> Rs<'a> {
     // ---- helpers ------------------------------------------------------------------
 
     fn is_name(&self) -> bool {
-        self.is(Tk::Special) || (self.is(Tk::Word) && !is_keyword(self.text()) && self.text() != "_")
+        self.is(Tk::Special) || (self.is(Tk::Word) && !self.c.tok.keyword && self.text() != "_")
     }
 
     fn name(&mut self) -> R<Span> {
@@ -349,8 +356,8 @@ impl<'a> Rs<'a> {
         self.at(s)
     }
 
-    fn list<T>(&mut self, close: &'static str, mut f: impl FnMut(&mut Self) -> R<T>) -> R<Vec<T>> {
-        let mut v = Vec::new();
+    fn list(&mut self, close: &'static str, mut f: impl FnMut(&mut Self) -> R<NodeId>) -> R<Vec<NodeId>> {
+        let mut v = self.c.ast.list();
         while !self.at(close) {
             v.push(f(self)?);
             if !self.eat(",") {
@@ -504,7 +511,7 @@ impl<'a> Rs<'a> {
     fn simple_path(&mut self) -> R<NodeId> {
         let s = self.start();
         let leading = self.eat("::");
-        let mut segments = Vec::new();
+        let mut segments = self.c.ast.list();
         loop {
             let ss = self.start();
             let t = self.c.tok;
@@ -522,7 +529,7 @@ impl<'a> Rs<'a> {
 
     fn path_inner(&mut self, expr: bool) -> R<NodeId> {
         let s = self.start();
-        let mut segments = Vec::new();
+        let mut segments = self.c.ast.list();
         let (mut qself, mut as_trait) = (None, None);
         let mut leading = false;
         if self.at_split("<") {
@@ -592,7 +599,7 @@ impl<'a> Rs<'a> {
         let s = self.start();
         self.at_split("<");
         self.expect("<")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_split(">") {
             v.push(self.nest(Self::generic_arg)?);
             if !self.eat(",") {
@@ -648,7 +655,7 @@ impl<'a> Rs<'a> {
             return Ok(Vec::new());
         }
         self.bump();
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_split(">") {
             let s = self.start();
             let attrs = self.attrs()?;
@@ -677,7 +684,7 @@ impl<'a> Rs<'a> {
     }
 
     fn where_clause(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         if !self.eat("where") {
             return Ok(v);
         }
@@ -711,7 +718,7 @@ impl<'a> Rs<'a> {
     }
 
     fn bounds(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         loop {
             let starts = matches!(self.c.tok.kind, Tk::Lifetime)
                 || self.at_path()
@@ -774,7 +781,7 @@ impl<'a> Rs<'a> {
     /// `<'a, T, Self>` in `use<...>` bounds.
     fn list_angle(&mut self) -> R<Vec<NodeId>> {
         self.expect("<")?;
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at_split(">") {
             v.push(if self.is(Tk::Lifetime) { self.lifetime() } else { self.path(false)? });
             if !self.eat(",") {
@@ -809,7 +816,7 @@ impl<'a> Rs<'a> {
             "(" => {
                 self.bump();
                 let mut comma = false;
-                let mut v = Vec::new();
+                let mut v = self.c.ast.list();
                 while !self.at(")") {
                     v.push(self.ty()?);
                     comma = self.eat(",");
@@ -900,7 +907,7 @@ impl<'a> Rs<'a> {
         }
         let b = node!(self, TraitBound, s, { path: first });
         self.bump();
-        let mut v = vec![b];
+        let mut v = self.c.ast.list_of(b);
         v.extend(self.bounds()?);
         Ok(node!(self, TypeTraitObject, s, { dyn: false, bounds: v }))
     }
@@ -911,7 +918,7 @@ impl<'a> Rs<'a> {
         self.expect("fn")?;
         self.expect("(")?;
         let mut variadic = false;
-        let mut inputs = Vec::new();
+        let mut inputs = self.c.ast.list();
         while !self.at(")") {
             let ps = self.start();
             let attrs = self.attrs()?;
@@ -956,7 +963,7 @@ impl<'a> Rs<'a> {
     // ---- items --------------------------------------------------------------------------------------
 
     fn items(&mut self, top: bool) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.is(Tk::Eof) && !self.c.gave_up {
             if self.at("}") {
                 if !top {
@@ -1198,7 +1205,7 @@ impl<'a> Rs<'a> {
         self.nest(|p| {
             let s = p.start();
             let leading = p.eat("::");
-            let mut prefix = Vec::new();
+            let mut prefix = p.c.ast.list();
             loop {
                 if p.at("*") {
                     p.bump();
@@ -1455,7 +1462,7 @@ impl<'a> Rs<'a> {
             if !p.at("|") {
                 return Ok(if lead { node!(p, PatOr, s, { cases: vec![first] }) } else { first });
             }
-            let mut v = vec![first];
+            let mut v = p.c.ast.list_of(first);
             while p.eat("|") {
                 v.push(p.pattern_no_or()?);
             }
@@ -1495,7 +1502,7 @@ impl<'a> Rs<'a> {
             }
             "(" => {
                 self.bump();
-                let (mut v, mut comma) = (Vec::new(), false);
+                let (mut v, mut comma) = (self.c.ast.list(), false);
                 while !self.at(")") {
                     v.push(self.pattern()?);
                     comma = self.eat(",");
@@ -1541,21 +1548,21 @@ impl<'a> Rs<'a> {
         if self.c.ast.kind(lo) != K::ExprPath {
             return Ok(match self.c.ast.kind(lo) {
                 K::ExprMacro => {
-                    let mac = self.c.ast.raw_node(lo, "mac");
+                    let mac = self.c.ast.raw_node(lo, name!("mac"));
                     node!(self, PatMacro, s, { mac: mac })
                 }
                 K::ExprConst => node!(self, PatConst, s, { block: lo }),
                 _ => node!(self, PatLit, s, { expr: lo }),
             });
         }
-        let path = self.c.ast.raw_node(lo, "path").unwrap();
+        let path = self.c.ast.raw_node(lo, name!("path")).unwrap();
         if self.eat("(") {
             let v = self.list(")", Self::pattern)?;
             return Ok(node!(self, PatTupleStruct, s, { path: path, elems: v }));
         }
         if self.eat("{") {
             let mut rest = false;
-            let mut fields = Vec::new();
+            let mut fields = self.c.ast.list();
             while !self.at("}") {
                 let fs = self.start();
                 let attrs = self.attrs()?;
@@ -1574,7 +1581,7 @@ impl<'a> Rs<'a> {
                 } else {
                     self.eat("box");
                     let p = self.binding()?;
-                    let member = self.c.ast.raw(p, "name").unwrap();
+                    let member = self.c.ast.raw(p, name!("name")).unwrap();
                     fields.push(node!(self, FieldPat, fs, { attrs: Opt(attrs), member: member, shorthand: true, pat: p }));
                 }
                 if !self.eat(",") {
@@ -1648,7 +1655,7 @@ impl<'a> Rs<'a> {
     }
 
     fn statements(&mut self) -> Vec<NodeId> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") && !self.is(Tk::Eof) && !self.c.gave_up {
             if self.eat(";") {
                 continue;
@@ -1816,7 +1823,7 @@ impl<'a> Rs<'a> {
                 _ => false,
             },
             Tk::Word => {
-                !is_keyword(self.text())
+                !self.c.tok.keyword
                     || self.at_any(&[
                         "self", "Self", "super", "crate", "true", "false", "if", "match", "loop", "while", "for", "unsafe", "async",
                         "move", "return", "break", "continue", "const", "static",
@@ -2039,7 +2046,7 @@ impl<'a> Rs<'a> {
     }
 
     fn match_arms(&mut self) -> R<Vec<NodeId>> {
-        let mut v = Vec::new();
+        let mut v = self.c.ast.list();
         while !self.at("}") {
             let s = self.start();
             let attrs = self.attrs()?;
@@ -2081,7 +2088,7 @@ impl<'a> Rs<'a> {
                 "(" => {
                     self.bump();
                     return self.structs(true, |p| {
-                        let (mut v, mut comma) = (Vec::new(), false);
+                        let (mut v, mut comma) = (p.c.ast.list(), false);
                         while !p.at(")") {
                             v.push(p.expr()?);
                             comma = p.eat(",");
@@ -2108,7 +2115,7 @@ impl<'a> Rs<'a> {
                             p.expect("]")?;
                             return Ok(node!(p, ExprRepeat, s, { expr: first, len: len }));
                         }
-                        let mut v = vec![first];
+                        let mut v = p.c.ast.list_of(first);
                         if p.eat(",") {
                             v.extend(p.list("]", Self::expr)?);
                         } else {
@@ -2178,7 +2185,7 @@ impl<'a> Rs<'a> {
 
     fn struct_expr(&mut self, s: u32, path: NodeId) -> R<NodeId> {
         self.bump();
-        let (mut fields, mut rest, mut dots) = (Vec::new(), None, false);
+        let (mut fields, mut rest, mut dots) = (self.c.ast.list(), None, false);
         while !self.at("}") {
             let fs = self.start();
             let attrs = self.attrs()?;
@@ -2224,7 +2231,7 @@ impl<'a> Rs<'a> {
         let is_static = self.eat("static");
         let is_async = self.eat("async");
         let mv = self.eat("move");
-        let mut inputs = Vec::new();
+        let mut inputs = self.c.ast.list();
         if !self.eat("||") {
             self.expect("|")?;
             while !self.at("|") {
@@ -2255,6 +2262,9 @@ impl<'a> Rs<'a> {
         Ok(match t.kind {
             Tk::Word if matches!(text, "true" | "false") => node!(self, LitBool, t.start, { value: text == "true" }),
             Tk::Num => {
+                if let Some(v) = small_int(text) {
+                    return Ok(node!(self, LitInt, t.start, { value: v, suffix: String::new(), raw: raw }));
+                }
                 let clean = text.replace('_', "");
                 let radix = match clean.get(..2) {
                     Some("0x") => 16,

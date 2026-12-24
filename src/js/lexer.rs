@@ -1,16 +1,31 @@
 use super::*;
 
-const PUNCT: &[&str] = &[
+const PUNCT: [Op; 33] = operators([
     ">>>=", "...", "===", "!==", "**=", "<<=", ">>=", ">>>", "&&=", "||=", "??=", "=>", "==", "!=", "<=", ">=", "&&", "||", "??", "?.",
     "++", "--", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<", ">>", "**",
-];
+]);
+
+/// The first line break, which can also be U+2028 or U+2029.
+fn line_break(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\n' | b'\r' => return Some(i),
+            0xe2 if b[i + 1] == 0x80 && matches!(b[i + 2], 0xa8 | 0xa9) => return Some(i),
+            _ => i += 1,
+        }
+    }
+    None
+}
 
 impl<'a> Js<'a> {
     pub(super) fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
             match self.c.byte(0) {
-                b' ' | b'\t' | 0x0b | 0x0c => self.c.pos += 1,
+                b' ' | b'\t' => self.c.eat_spaces(),
+                0x0b | 0x0c => self.c.pos += 1,
                 b'\n' | b'\r' => {
                     nl = true;
                     self.c.pos += 1;
@@ -18,14 +33,14 @@ impl<'a> Js<'a> {
                 b'/' if self.c.byte(1) == b'/' => self.line_comment(),
                 b'/' if self.c.byte(1) == b'*' => {
                     let s = self.c.pos;
-                    match self.c.rest()[2..].find("*/") {
-                        Some(i) => self.c.pos += i + 4,
+                    match self.c.block_comment(s + 2) {
+                        Some(n) => self.c.pos += n,
                         None => {
                             self.c.pos = self.c.src.len();
                             return self.bad(s, nl, "Unterminated comment");
                         }
                     }
-                    nl |= self.c.src[s..self.c.pos].contains(['\n', '\r', '\u{2028}', '\u{2029}']);
+                    nl |= line_break(&self.c.src[s..self.c.pos]).is_some();
                     self.c.comment(s, true);
                 }
                 b'#' if self.c.pos == 0 && self.c.byte(1) == b'!' => self.line_comment(),
@@ -66,7 +81,7 @@ impl<'a> Js<'a> {
             }
             b'.' | b'<' | b'>' | b'=' | b'!' | b'+' | b'-' | b'*' | b'/' | b'%' | b'&' | b'|' | b'^' | b'?' => {
                 let r = &self.c.src.as_bytes()[s..];
-                let n = PUNCT.iter().find(|p| r.starts_with(p.as_bytes())).map_or(1, |p| p.len());
+                let n = operator_len(r, &PUNCT);
                 // `a?.5:b` is a conditional.
                 let n = if n == 2 && r.starts_with(b"?.") && r.get(2).is_some_and(|c| c.is_ascii_digit()) { 1 } else { n };
                 self.c.pos += n;
@@ -83,12 +98,13 @@ impl<'a> Js<'a> {
     fn line_comment(&mut self) {
         let s = self.c.pos;
         let r = self.c.rest();
-        self.c.pos += r.find(['\n', '\r', '\u{2028}', '\u{2029}']).unwrap_or(r.len());
+        self.c.pos += line_break(r).unwrap_or(r.len());
         self.c.comment(s, false);
     }
 
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        Token { kind, start: s as u32, end: self.c.pos as u32, nl }
+        let keyword = kind == Tk::Word && is_reserved(&self.c.src[s..self.c.pos]);
+        Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
     fn bad(&mut self, s: usize, nl: bool, msg: &'static str) -> Token {
@@ -249,7 +265,10 @@ impl<'a> Js<'a> {
                     self.c.pos += 2;
                     return self.token(Tk::Template, s, nl);
                 }
-                _ => self.c.pos += 1,
+                _ => {
+                    self.c.pos += 1;
+                    self.c.eat_plain();
+                }
             }
         }
     }
@@ -288,7 +307,7 @@ impl<'a> Js<'a> {
         let end = self.c.pos as u32;
         self.c.pos += 1;
         self.c.eat_word();
-        self.c.tok = Token { kind: Tk::Str, start: t.start, end: self.c.pos as u32, nl: t.nl };
+        self.c.tok = Token { kind: Tk::Str, start: t.start, end: self.c.pos as u32, nl: t.nl, keyword: false };
         Ok(end)
     }
 
@@ -451,6 +470,9 @@ pub(super) fn cook(s: &str, template: bool) -> Option<String> {
 }
 
 pub(super) fn number_value(t: &str) -> f64 {
+    if let Some(v) = small_int(t) {
+        return v;
+    }
     let t = t.replace('_', "");
     let radix = match t.get(..2) {
         Some("0x" | "0X") => 16,
