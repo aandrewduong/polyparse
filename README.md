@@ -43,7 +43,10 @@ from the measured speed to 10 MB of source, and take the best of several runs. W
 - CPU time and memory for tsc include binding, a small step after parsing.
 - CPython's figures include building a Python object for every node.
 - Memory includes each program's startup, which is 5 MB for polyparse and several times that for most native parsers.
-- The other languages are measured on their own standard library. TypeScript is one large `.d.ts` file repeated.
+- TypeScript is measured on one large `.d.ts` file repeated, and the other languages on their own standard library.
+
+On an M2 Pro, polyparse is also faster than each native parser on one thread; tsc's multi-threaded default is 1.26×
+faster than single-threaded polyparse.
 
 ## Conformance
 
