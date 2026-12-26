@@ -5,19 +5,19 @@ use crate::kind::Kind as K;
 
 /// Binary operator precedence; `None` when `t` is not one.
 fn precedence(t: &str) -> Option<u8> {
-    Some(match t {
-        "??" => 1,
-        "||" => 2,
-        "&&" => 3,
-        "|" => 4,
-        "^" => 5,
-        "&" => 6,
-        "==" | "!=" | "===" | "!==" => 7,
-        "<" | ">" | "<=" | ">=" | "instanceof" | "in" | "as" | "satisfies" => 8,
-        "<<" | ">>" | ">>>" => 9,
-        "+" | "-" => 10,
-        "*" | "/" | "%" => 11,
-        "**" => 12,
+    Some(match t.as_bytes() {
+        b"??" => 1,
+        b"||" => 2,
+        b"&&" => 3,
+        b"|" => 4,
+        b"^" => 5,
+        b"&" => 6,
+        b"==" | b"!=" | b"===" | b"!==" => 7,
+        b"<" | b">" | b"<=" | b">=" | b"instanceof" | b"in" | b"as" | b"satisfies" => 8,
+        b"<<" | b">>" | b">>>" => 9,
+        b"+" | b"-" => 10,
+        b"*" | b"/" | b"%" => 11,
+        b"**" => 12,
         _ => return None,
     })
 }

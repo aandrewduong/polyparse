@@ -201,13 +201,19 @@ impl<'a> Core<'a> {
     }
     /// The length of the text up to and including `*/`.
     pub fn block_comment(&self, from: usize) -> Option<usize> {
+        const STEP: usize = 32;
+        let b = self.src.as_bytes();
         let mut at = from;
-        loop {
-            at += self.src[at..].find('/')? + 1;
-            if at > from + 1 && self.src.as_bytes()[at - 2] == b'*' {
-                return Some(at - self.pos);
+        // Doc comments are full of `/` and `*`, so look for the pair, a block at a time.
+        while let Some(block) = b.get(at..at + STEP + 1) {
+            let (first, second) = (&block[..STEP], &block[1..]);
+            if first.iter().zip(second).fold(false, |hit, (x, y)| hit | ((*x == b'*') & (*y == b'/'))) {
+                break;
             }
+            at += STEP;
         }
+        let end = b.get(at..)?.windows(2).position(|w| w == b"*/")?;
+        Some(at + end + 2 - self.pos)
     }
     /// Skips to the end of the current line, not consuming the break.
     pub fn eat_line(&mut self) {
@@ -348,15 +354,20 @@ macro_rules! common_methods {
             }
             hit
         }
+        #[inline(always)]
         fn expect(&mut self, s: &'static str) -> R<Token> {
             if self.at(s) {
                 Ok(self.bump())
             } else {
-                if self.c.quiet {
-                    return self.fail("");
-                }
-                self.fail(format!("Expected `{s}` but found {}", self.found()))
+                self.expected(s)
             }
+        }
+        #[cold]
+        fn expected(&self, s: &'static str) -> R<Token> {
+            if self.c.quiet {
+                return self.fail("");
+            }
+            self.fail(format!("Expected `{s}` but found {}", self.found()))
         }
         #[inline]
         fn text(&self) -> &'a str {

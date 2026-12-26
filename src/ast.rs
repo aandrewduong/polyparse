@@ -181,7 +181,7 @@ impl<'a> Ast<'a> {
         id
     }
 
-    #[inline]
+    #[inline(always)]
     fn pack(&mut self, field: Field, value: Raw) -> Prop {
         let (tag, a, b) = match value {
             Raw::Skip => (Tag::Skip, 0, 0),

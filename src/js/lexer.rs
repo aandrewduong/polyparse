@@ -29,6 +29,7 @@ impl<'a> Js<'a> {
                 b'\n' | b'\r' => {
                     nl = true;
                     self.c.pos += 1;
+                    self.c.eat_spaces();
                 }
                 b'/' if self.c.byte(1) == b'/' => self.line_comment(),
                 b'/' if self.c.byte(1) == b'*' => {
@@ -61,7 +62,15 @@ impl<'a> Js<'a> {
         let s = self.c.pos;
         let b = self.c.byte(0);
         let kind = match b {
-            b'a'..=b'z' | b'A'..=b'Z' | b'_' | b'$' => return self.word(s, nl),
+            b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                self.c.eat_word();
+                if matches!(self.c.byte(0), b'$' | b'\\') {
+                    self.c.pos = s;
+                    return self.word(s, nl);
+                }
+                Tk::Word
+            }
+            b'$' => return self.word(s, nl),
             0 if s >= self.c.src.len() => Tk::Eof,
             b'0'..=b'9' => return self.number(s, nl),
             b'.' if self.c.byte(1).is_ascii_digit() => return self.number(s, nl),
