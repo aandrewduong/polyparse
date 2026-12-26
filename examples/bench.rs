@@ -1,0 +1,41 @@
+//! Times parsing of the files in some folders, already in memory, on one thread.
+//! Usage: bench <seconds> <folder>...   Prints one line of JSON per folder; see `tools/benchmark/run.js`.
+
+use polyparse::{Source, SourceType};
+use std::hint::black_box;
+use std::time::{Duration, Instant};
+
+fn main() {
+    let mut args = std::env::args().skip(1);
+    let seconds = args.next().and_then(|s| s.parse().ok()).expect("usage: bench <seconds> <folder>...");
+    for folder in args {
+        let files = read(&folder).unwrap_or_else(|e| panic!("{folder}: {e}"));
+        println!("{}", time(&files, Duration::from_secs_f64(seconds)));
+    }
+}
+
+fn read(folder: &str) -> std::io::Result<Vec<(String, SourceType)>> {
+    let mut files = Vec::new();
+    for entry in std::fs::read_dir(folder)? {
+        let path = entry?.path();
+        if let Some(ty) = SourceType::from_path(&path) {
+            files.push((std::fs::read_to_string(path)?, ty));
+        }
+    }
+    Ok(files)
+}
+
+/// The fastest pass over all files, which is the one least disturbed by other programs.
+fn time(files: &[(String, SourceType)], limit: Duration) -> String {
+    let megabytes = files.iter().map(|f| f.0.len()).sum::<usize>() as f64 / 1e6;
+    let rejected = files.iter().filter(|(text, ty)| !Source::from_str(text, *ty).parse().diagnostics.is_empty()).count();
+    let (started, mut best) = (Instant::now(), Duration::MAX);
+    while started.elapsed() < limit {
+        let pass = Instant::now();
+        for (text, ty) in files {
+            black_box(Source::from_str(text, *ty).parse());
+        }
+        best = best.min(pass.elapsed());
+    }
+    format!("{{\"mb\":{megabytes:.1},\"speed\":{:.1},\"rejected\":{rejected}}}", megabytes / best.as_secs_f64())
+}

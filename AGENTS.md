@@ -14,7 +14,8 @@ polyparse is one crate with no dependencies. Keep it that way: no crates, no `un
 | `src/kind.rs` | Generated node kinds and field names. Never edit it by hand. |
 | `src/main.rs` | The command line tool |
 | `examples/dump.rs` | Prints trees as JSON for the comparison scripts |
-| `tools/` | The generator for `kind.rs` and the comparison scripts |
+| `examples/bench.rs` | Times parsing for the benchmark |
+| `tools/` | The generator for `kind.rs`, the comparison scripts and the benchmark |
 
 ## Build and test
 
@@ -87,7 +88,16 @@ of `examples/dump.rs` from before and after: it should be identical, for broken 
   CommonJS files gained nothing. Neither did keeping the token that `peek` found, although a fifth of all lexing on
   `.d.ts` files is for `peek`.
 
-## Benchmark claims
+## Benchmark
+
+```sh
+cargo build --release --examples
+node --expose-internals tools/benchmark/corpus.js <new folder> <node_modules folder>
+node tools/benchmark/run.js <that folder> --tsc <tsc program> --baseline <bench program of an older build>
+```
+
+This compares speed with each native parser, and with an older build if given. Run nothing else meanwhile, and repeat it
+before trusting a difference below 3%. It does not measure memory: use `/usr/bin/time` on `polyparse --check --threads 1`.
 
 `benchmark.png` and the figures in `README.md` were measured by hand. Do not change them without measuring again, and
 keep the notes on what each native parser's figure includes.
