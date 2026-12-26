@@ -37,6 +37,15 @@ fn precedence() {
     check(Language::Ruby, "not a == b && c", "(Program (Not (And (BinaryCall a b) c)))");
 }
 
+#[test]
+fn conditional_return_type() {
+    check(
+        Language::TypeScript,
+        "type A = B extends () => C extends D ? 1 : 2 ? 3 : 4",
+        "(Program (TSTypeAliasDeclaration A (TSConditionalType (TSTypeReference B) (TSFunctionType (TSTypeAnnotation (TSConditionalType (TSTypeReference C) (TSTypeReference D) (TSLiteralType 1) (TSLiteralType 2)))) (TSLiteralType 3) (TSLiteralType 4))))",
+    );
+}
+
 /// Attribute arguments are tokens, not the generic arguments of a path.
 #[test]
 fn rust_attributes() {

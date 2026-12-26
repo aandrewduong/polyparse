@@ -112,6 +112,20 @@ fn deep_nesting() {
     }
 }
 
+/// Each level needs a guess, so repeating failed ones would double the time per level.
+#[test]
+fn nested_infer_constraints() {
+    for (open, close) in [("[infer U extends ", " ? 1 : 0]"), ("() => infer U extends ", " ? 1 : 0")] {
+        for n in [30, 200] {
+            let src = format!("type A<T> = T extends {}1{} ? 1 : 0;", open.repeat(n), close.repeat(n));
+            let t = Instant::now();
+            let r = parse(Language::TypeScript, &src);
+            assert!(t.elapsed() < Duration::from_secs(10), "{open:?} x{n} took {:?}", t.elapsed());
+            assert!(r.diagnostics.is_empty(), "{open:?} x{n}: {:?}", r.diagnostics.first());
+        }
+    }
+}
+
 #[test]
 fn recovery_keeps_the_rest() {
     let cases = [

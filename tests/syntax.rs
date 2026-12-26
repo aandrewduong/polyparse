@@ -95,6 +95,9 @@ fn typescript() {
         "type T = | A | B; type O = -1 | `a` | null; for (const x of <any>y) ;",
         "using x = y; accessor; class Q { accessor z = 1 }",
         "x = y as any as Array<Array<Array<number>>>; a?.b!.c; let v = a! + b",
+        "type Equal<T, U> = (<V>() => V extends T ? 1 : 2) extends <V>() => V extends U ? 1 : 2 ? true : false",
+        "type A<T> = T extends abstract new () => T extends 1 ? 2 : 3 ? 4 : 5; type B<T> = T extends (x: T) => x is T extends 1 ? 2 : 3 ? 4 : 5",
+        "type A<T> = T extends () => infer R extends string ? 2 : 3 ? 4 : 5; type B<T> = T extends () => (infer R extends string) ? 4 : 5",
     ]);
     accept(t.with_jsx(true), &["const a = <A<string> b={c}>{d as e}</A>; const f = <T,>(x: T) => <div>{x}</div>"]);
     reject(
@@ -107,6 +110,7 @@ fn typescript() {
             "class A { x: number y }",
             "function f(x: string { }",
             "let a: Array<number = 1",
+            "type A<T> = T extends () => infer R extends string ? 4 : 5;",
         ],
     );
 }

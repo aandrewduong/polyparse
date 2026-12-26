@@ -350,7 +350,11 @@ impl<'a> Js<'a> {
     fn function_type_rest(&mut self, s: u32, tp: Option<NodeId>, params: Vec<NodeId>, ctor: bool, is_abstract: bool) -> R<NodeId> {
         let rs = self.start();
         self.expect("=>")?;
-        let ty = self.return_type()?;
+        // Conditional types are allowed here even in `A extends () => B extends C ? D : E ? F : G`.
+        let saved = std::mem::replace(&mut self.no_cond_type, false);
+        let ty = self.return_type();
+        self.no_cond_type = saved;
+        let ty = ty?;
         let ret = node!(self, TSTypeAnnotation, rs, { typeAnnotation: ty });
         Ok(if ctor {
             node!(self, TSConstructorType, s, { abstract: is_abstract, typeParameters: Opt(tp), params: params, returnType: ret })
@@ -404,8 +408,9 @@ impl<'a> Js<'a> {
             let ps = self.start();
             let name = self.ident()?;
             let no_cond = self.no_cond_type;
-            let constraint = if self.at("extends") {
-                self.attempt(|p| {
+            let at = self.start();
+            let constraint = if self.at("extends") && (no_cond || !self.not_constraint.contains(&at)) {
+                let constraint = self.attempt(|p| {
                     p.bump();
                     let saved = std::mem::replace(&mut p.no_cond_type, true);
                     let c = p.ty();
@@ -417,7 +422,11 @@ impl<'a> Js<'a> {
                     } else {
                         Ok(c)
                     }
-                })
+                });
+                if constraint.is_none() && !no_cond {
+                    self.not_constraint.insert(at);
+                }
+                constraint
             } else {
                 None
             };
