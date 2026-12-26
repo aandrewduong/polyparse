@@ -39,14 +39,15 @@ func main() {
 		sources = append(sources, source)
 		size += len(source)
 	}
-	best := math.Inf(1)
+	best, passes := math.Inf(1), 0
 	for started := time.Now(); time.Since(started).Seconds() < seconds; {
 		pass := time.Now()
 		for _, source := range sources {
 			parse(source)
 		}
 		best = min(best, time.Since(pass).Seconds())
+		passes++
 	}
 	megabytes := float64(size) / 1e6
-	fmt.Printf("{\"mb\":%.3f,\"speed\":%.3f,\"rejected\":%d}\n", megabytes, megabytes/best, rejected)
+	fmt.Printf("{\"mb\":%.3f,\"speed\":%.3f,\"passes\":%d,\"rejected\":%d}\n", megabytes, megabytes/best, passes, rejected)
 }

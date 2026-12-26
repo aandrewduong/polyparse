@@ -5,7 +5,7 @@ const fs = require('fs'), os = require('os'), path = require('path'), { execFile
 const acorn = require('internal/deps/acorn/acorn/dist/acorn');
 const [out, packages] = process.argv.slice(2);
 if (!packages) throw new Error('usage: node --expose-internals corpus.js <new folder> <node_modules folder>');
-const LIMIT = 10e6, MIN_FILE = 500, MAX_FILE = 400e3, DOM_COPIES = 10;
+const LIMIT = 10e6, ONE_FILE = 8e6, MIN_FILE = 500, MAX_FILE = 400e3, DOM_COPIES = 10;
 
 const ask = (program, ...args) => execFileSync(program, args, { encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 function* walk(dir, accept, skip = []) {
@@ -61,20 +61,45 @@ function choose(language) {
   return [...seen];
 }
 
+/// Many files as one, to measure memory. Files that only make sense alone are left out.
+const join = {
+  js: null, ts: null,
+  py: (texts) => texts.join('\n'),
+  rb: (texts) => texts.filter((t) => !/^__END__/m.test(t)).join('\n'),
+  rs: (texts) => texts.map((t, i) => `mod m${i} {\n${t}\n}\n`).join(''),
+  java: (texts) => texts.map((t) => t.replace(/^(package|import)\s[^;]*;/gm, '')).join('\n'),
+  go: (texts) => 'package p\n' + texts.map((t) => t.replace(/^package\s+\w+/gm, '').replace(/^import\s*(\([^)]*\)|.*)/gm, '')).join('\n'),
+};
+function writeOne(language, texts) {
+  if (!join[language]) return;
+  const chosen = [];
+  // Ruby's library is smaller than this, so some of it comes twice.
+  for (let i = 0, size = 0; size < ONE_FILE; i++) {
+    chosen.push(texts[i % texts.length]);
+    size += Buffer.byteLength(chosen[i]);
+  }
+  fs.mkdirSync(path.join(out, `${language}-one`));
+  fs.writeFileSync(path.join(out, `${language}-one/0.${language}`), join[language](chosen));
+}
+
 fs.mkdirSync(out); // Fails if it exists, rather than mixing two sets of files.
 for (const language of Object.keys(sources)) {
   let texts;
   try { texts = choose(language); } catch (e) { console.log(`${language}: left out, ${e.message.split('\n')[0]}`); continue; }
   const dir = path.join(out, language);
   fs.mkdirSync(dir);
+  writeOne(language, texts);
   // rustc only reports how long a whole crate takes.
-  if (language === 'rs') texts = [texts.map((t, i) => `mod m${i} {\n${t}\n}\n`).join('')];
+  if (language === 'rs') texts = [join.rs(texts)];
   texts.forEach((t, i) => fs.writeFileSync(path.join(dir, `${i}.${language}`), t));
   console.log(`${language}: ${texts.length} files, ${(texts.reduce((n, t) => n + Buffer.byteLength(t), 0) / 1e6).toFixed(1)} MB`);
 }
 const dom = walk(packages, (n) => n === 'lib.dom.d.ts').next().value;
 if (dom) {
-  fs.mkdirSync(path.join(out, 'dts'));
-  fs.writeFileSync(path.join(out, 'dts/dom.d.ts'), fs.readFileSync(dom, 'utf8').repeat(DOM_COPIES));
+  const text = fs.readFileSync(dom, 'utf8');
+  for (const [dir, copies] of [['dts', DOM_COPIES], ['dts-one', Math.round(ONE_FILE / text.length)]]) {
+    fs.mkdirSync(path.join(out, dir));
+    fs.writeFileSync(path.join(out, dir, 'dom.d.ts'), text.repeat(copies));
+  }
   console.log(`dts: lib.dom.d.ts, ${DOM_COPIES} times`);
 }

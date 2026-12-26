@@ -1,5 +1,6 @@
 //! Times parsing of the files in some folders, already in memory, on one thread.
-//! Usage: bench <seconds> <folder>...   Prints one line of JSON per folder; see `tools/benchmark/run.js`.
+//! Usage: bench <seconds> <folder>...   With 0 seconds, parses each file just once.
+//!   Prints one line of JSON per folder; see `tools/benchmark/run.js`.
 
 use polyparse::{Source, SourceType};
 use std::hint::black_box;
@@ -29,13 +30,14 @@ fn read(folder: &str) -> std::io::Result<Vec<(String, SourceType)>> {
 fn time(files: &[(String, SourceType)], limit: Duration) -> String {
     let megabytes = files.iter().map(|f| f.0.len()).sum::<usize>() as f64 / 1e6;
     let rejected = files.iter().filter(|(text, ty)| !Source::from_str(text, *ty).parse().diagnostics.is_empty()).count();
-    let (started, mut best) = (Instant::now(), Duration::MAX);
+    let (started, mut best, mut passes) = (Instant::now(), Duration::MAX, 0);
     while started.elapsed() < limit {
         let pass = Instant::now();
         for (text, ty) in files {
             black_box(Source::from_str(text, *ty).parse());
         }
         best = best.min(pass.elapsed());
+        passes += 1;
     }
-    format!("{{\"mb\":{megabytes:.1},\"speed\":{:.1},\"rejected\":{rejected}}}", megabytes / best.as_secs_f64())
+    format!("{{\"mb\":{megabytes:.3},\"speed\":{:.1},\"passes\":{passes},\"rejected\":{rejected}}}", megabytes / best.as_secs_f64())
 }

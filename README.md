@@ -30,23 +30,25 @@ cargo run --release -- file.py        # print the tree as JSON
 cargo run --release -- --check src    # check a folder for syntax errors, using every processor
 ```
 
-<img alt="Parsing speed of polyparse, before and after its latest changes, and of each language's own parser" src="benchmark.png">
+<img alt="polyparse and each language's native parser: parse time, CPU time and peak memory" src="benchmark.png">
 
 ## Benchmarks
 
-polyparse and each language's own parser ran one at a time on the same files, on an Apple M2 Pro. The chart shows the
-fastest of several passes, in MB of source per second. When reading it:
+Each native parser ran alone on the same files as polyparse, on an Apple M2 Pro. Times are scaled from the measured
+speed to 10 MB of source. Parse time is the best of several runs. When reading the chart:
 
-- "Before" is polyparse at commit `ec7edb0`.
 - polyparse parses each file on one thread, as the library does. Only the command-line tool works on several files at
   once.
-- tsc is also shown on one thread. With all its threads it is 1.3× as fast as single-threaded polyparse on the `.ts`
-  files.
-- tsc and rustc report their own parse time, without binding or later steps. tsc's may include reading the files.
-- CPython's figure includes building a Python object for every node. Prism's does not include building Ruby objects.
-- acorn is written in JavaScript, so it is a point of reference rather than a native parser.
-- The `.d.ts` source is `lib.dom.d.ts` repeated, the other TypeScript and JavaScript comes from npm packages, and the
-  other languages use their own standard library.
+- CPU time for javac includes the JVM's compiler and garbage collector threads.
+- tsc and rustc report their own parse time, but their CPU time is that of the whole program. For tsc, CPU time and
+  memory include binding, a small step after parsing.
+- CPython's figures include building a Python object for every node. Prism's do not include building Ruby objects.
+- Memory includes each program's startup.
+- TypeScript is measured on `lib.dom.d.ts` repeated, which is mostly comments, and the other languages on their own
+  standard library.
+
+On 936 ordinary `.ts` files, polyparse is 2.2× faster than tsc on one thread, and tsc with all its threads is 1.3× faster
+than single-threaded polyparse.
 
 To run it yourself, see [AGENTS.md](AGENTS.md#benchmark).
 

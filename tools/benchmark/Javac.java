@@ -49,13 +49,16 @@ class Javac {
                 }
             }
         }
+        int passes = 0;
         double best = Double.POSITIVE_INFINITY;
         long end = System.nanoTime() + (long) (Double.parseDouble(args[1]) * 1e9);
         while (System.nanoTime() < end) {
             long start = System.nanoTime();
             parse(sources);
             best = Math.min(best, (System.nanoTime() - start) / 1e9);
+            passes++;
         }
-        System.out.printf(Locale.ROOT, "{\"mb\":%.3f,\"speed\":%.3f,\"rejected\":%d}%n", bytes / 1e6, bytes / 1e6 / best, rejected);
+        System.out.printf(Locale.ROOT, "{\"mb\":%.3f,\"speed\":%.3f,\"passes\":%d,\"rejected\":%d}%n",
+            bytes / 1e6, bytes / 1e6 / best, passes, rejected);
     }
 }

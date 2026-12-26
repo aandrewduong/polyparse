@@ -96,8 +96,9 @@ node --expose-internals tools/benchmark/corpus.js <new folder> <node_modules fol
 node tools/benchmark/run.js <that folder> --tsc <tsc program> --baseline <bench program of an older build>
 ```
 
-This compares speed with each native parser, and with an older build if given. Run nothing else meanwhile, and repeat it
-before trusting a difference below 3%. It does not measure memory: use `/usr/bin/time` on `polyparse --check --threads 1`.
+This compares speed, CPU time and peak memory with each native parser, and speed with an older build if given. It takes
+about two minutes. Run nothing else meanwhile, and repeat it before trusting a difference below 3%.
 
-`benchmark.png` and the figures in `README.md` come from `tools/benchmark` on an M2 Pro. The chart itself was drawn by
-hand. Do not change them without measuring again, and keep the notes on what each native parser's figure includes.
+`benchmark.png` and the figures in `README.md` come from this, on an M2 Pro. To draw the chart again, pass `--json` and
+see `tools/benchmark/chart.js`. Do not change the figures without measuring again, and keep the notes on what each native
+parser's figure includes.
