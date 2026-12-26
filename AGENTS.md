@@ -99,5 +99,5 @@ node tools/benchmark/run.js <that folder> --tsc <tsc program> --baseline <bench 
 This compares speed with each native parser, and with an older build if given. Run nothing else meanwhile, and repeat it
 before trusting a difference below 3%. It does not measure memory: use `/usr/bin/time` on `polyparse --check --threads 1`.
 
-`benchmark.png` and the figures in `README.md` were measured by hand. Do not change them without measuring again, and
-keep the notes on what each native parser's figure includes.
+`benchmark.png` and the figures in `README.md` come from `tools/benchmark` on an M2 Pro. The chart itself was drawn by
+hand. Do not change them without measuring again, and keep the notes on what each native parser's figure includes.
