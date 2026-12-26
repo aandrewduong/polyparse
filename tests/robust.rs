@@ -112,6 +112,34 @@ fn deep_nesting() {
     }
 }
 
+#[test]
+fn deep_regular_expressions() {
+    for (open, close) in [("(", ")"), ("(?<!", ")"), ("[", "]"), ("[a--", "]"), ("(?<a>|", ")"), ("{", ""), ("\\p{L", ""), ("\\u{1", "")] {
+        for n in [30, 20_000] {
+            for close in [close, ""] {
+                let src = format!("/{}a{}/v", open.repeat(n), close.repeat(n));
+                let t = Instant::now();
+                parse(Language::JavaScript, &src);
+                assert!(t.elapsed() < Duration::from_secs(10), "{open:?} x{n} took {:?}", t.elapsed());
+            }
+        }
+    }
+}
+
+#[test]
+fn many_named_groups() {
+    const COUNT: usize = 20_000;
+    let nested: String = (0..COUNT).map(|i| format!("(?<a{i}>")).collect::<String>() + &")".repeat(COUNT);
+    let siblings = "(?<a>)|".repeat(COUNT);
+    let references: String = (0..COUNT).map(|i| format!("(?<a{i}>)\\k<a{i}>")).collect();
+    for src in [nested, siblings, references] {
+        let t = Instant::now();
+        let src = format!("/{src}/");
+        assert!(parse(Language::JavaScript, &src).diagnostics.is_empty());
+        assert!(t.elapsed() < Duration::from_secs(10), "took {:?}", t.elapsed());
+    }
+}
+
 /// Each level needs a guess, so repeating failed ones would double the time per level.
 #[test]
 fn nested_infer_constraints() {

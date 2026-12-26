@@ -1,3 +1,4 @@
+use super::early::Parent;
 use super::*;
 use crate::ast::{Field, NodeId, Opt, Raw};
 use crate::kind::Kind as K;
@@ -5,6 +6,7 @@ use crate::kind::Kind as K;
 impl<'a> Js<'a> {
     pub(super) fn program(&mut self) {
         self.c.tok = self.lex();
+        self.prologue = true;
         let body = self.statements(true);
         self.c.prev_end = self.c.src.len() as u32;
         let kind = if self.module { "module" } else { "script" };
@@ -15,7 +17,7 @@ impl<'a> Js<'a> {
     /// Statements up to `}` or the end of input, resynchronising after errors.
     fn statements(&mut self, top: bool) -> Vec<NodeId> {
         let mut v = self.c.ast.list();
-        let mut directives = true;
+        let mut directives = std::mem::take(&mut self.prologue);
         let mut ambient_reported = false;
         while !self.is(Tk::Eof) && !self.c.gave_up {
             if self.at("}") {
@@ -28,13 +30,14 @@ impl<'a> Js<'a> {
                 continue;
             }
             let (s, depth, cover) = (self.start(), self.c.depth, self.cover.len());
+            let (scope, labels) = (self.scope, self.labels.len());
             directives &= self.is(Tk::Str);
             self.top = top;
             match self.statement() {
                 Ok(n) => {
                     if self.cover.len() > cover {
-                        let at = self.cover[cover];
-                        self.report(Span::new(at, at + 1), "Default values are only allowed in destructuring patterns");
+                        let (at, message) = self.cover[cover];
+                        self.report(Span::new(at, at + 1), message);
                     }
                     if directives {
                         self.directive(n);
@@ -48,6 +51,8 @@ impl<'a> Js<'a> {
                 }
                 Err(e) => {
                     self.c.depth = depth;
+                    self.scope = scope;
+                    self.labels.truncate(labels);
                     if self.recover(e) {
                         self.skip_statement(s);
                     }
@@ -88,7 +93,11 @@ impl<'a> Js<'a> {
         if self.c.ast.kind(n) == K::ExpressionStatement && self.c.ast.kind(e) == K::Literal {
             let sp = self.c.ast.span(e);
             if sp.start == self.c.ast.span(n).start {
-                self.c.ast.add(n, name!("directive"), Raw::Text(Span::new(sp.start + 1, sp.end - 1)));
+                let text = Span::new(sp.start + 1, sp.end - 1);
+                self.c.ast.add(n, name!("directive"), Raw::Text(text));
+                if self.c.slice(text.start, text.end) == "use strict" {
+                    (self.scope.strict, self.scope.directive) = (true, true);
+                }
             }
         }
     }
@@ -150,7 +159,9 @@ impl<'a> Js<'a> {
 
     pub(super) fn fn_block(&mut self) -> R<NodeId> {
         let ambient = std::mem::replace(&mut self.ambient, false);
+        self.prologue = true;
         let r = self.block();
+        self.prologue = false;
         self.ambient = ambient;
         r
     }
@@ -160,7 +171,7 @@ impl<'a> Js<'a> {
     }
 
     /// The body of `if`, a loop, a label and so on, which cannot be a declaration.
-    fn body(&mut self, function: bool) -> R<NodeId> {
+    pub(super) fn body(&mut self, parent: Parent) -> R<NodeId> {
         self.top = false;
         if self.at("let") && self.is_ident() {
             // On its own line, `let` is a variable's name here, unless `[` follows.
@@ -178,11 +189,12 @@ impl<'a> Js<'a> {
             K::VariableDeclaration => !matches!(self.c.ast.raw(n, name!("kind")), Some(Raw::Static("var"))),
             // Outside strict mode, browsers allow plain functions after `if` and labels.
             K::FunctionDeclaration => {
-                !function
-                    || (self.module && !self.ts)
+                matches!(parent, Parent::Loop | Parent::With)
+                    || (self.scope.strict && !self.ts)
                     || matches!(self.c.ast.raw(n, name!("async")), Some(Raw::Bool(true)))
                     || matches!(self.c.ast.raw(n, name!("generator")), Some(Raw::Bool(true)))
             }
+            K::LabeledStatement if parent != Parent::Label => self.labels_function(n),
             _ => false,
         };
         if bad {
@@ -190,6 +202,14 @@ impl<'a> Js<'a> {
             self.report(span, "A declaration needs a block here");
         }
         Ok(n)
+    }
+
+    fn labels_function(&self, mut n: NodeId) -> bool {
+        while self.c.ast.kind(n) == K::LabeledStatement {
+            let Some(body) = self.c.ast.raw_node(n, name!("body")) else { return false };
+            n = body;
+        }
+        self.c.ast.kind(n) == K::FunctionDeclaration
     }
 
     fn statement_inner(&mut self) -> R<NodeId> {
@@ -258,27 +278,35 @@ impl<'a> Js<'a> {
                 "if" => {
                     self.bump();
                     let test = self.paren_expr()?;
-                    let cons = self.body(true)?;
-                    let alt = if self.eat("else") { Some(self.body(true)?) } else { None };
+                    let cons = self.body(Parent::If)?;
+                    if self.ts && self.c.ast.kind(cons) == K::EmptyStatement {
+                        let span = self.c.ast.span(cons);
+                        self.report(span, "TypeScript does not allow an empty statement after `if`");
+                    }
+                    let alt = if self.eat("else") { Some(self.body(Parent::If)?) } else { None };
                     return Ok(node!(self, IfStatement, s, { test: test, consequent: cons, alternate: alt }));
                 }
                 "for" => return self.for_statement(),
                 "while" => {
                     self.bump();
                     let test = self.paren_expr()?;
-                    let body = self.body(false)?;
+                    let body = self.loop_body(s)?;
                     return Ok(node!(self, WhileStatement, s, { test: test, body: body }));
                 }
                 "do" => {
                     self.bump();
-                    let body = self.body(false)?;
+                    let body = self.loop_body(s)?;
                     self.expect("while")?;
                     let test = self.paren_expr()?;
                     self.eat(";");
                     return Ok(node!(self, DoWhileStatement, s, { body: body, test: test }));
                 }
                 "return" => {
-                    self.bump();
+                    let t = self.bump();
+                    // Node wraps scripts in a function.
+                    if !self.scope.returns && (self.module || self.ts || self.scope.no_arguments) {
+                        self.report(Span::new(t.start, t.end), "`return` can only be used in a function");
+                    }
                     let arg = if self.ends_statement() { None } else { Some(self.expr()?) };
                     self.semi()?;
                     return Ok(node!(self, ReturnStatement, s, { argument: arg }));
@@ -287,6 +315,7 @@ impl<'a> Js<'a> {
                     let brk = self.at("break");
                     self.bump();
                     let label = if self.ends_statement() { None } else { Some(self.ident()?) };
+                    self.check_jump(Span::new(s, self.c.prev_end), brk, label);
                     self.semi()?;
                     return Ok(if brk {
                         node!(self, BreakStatement, s, { label: label })
@@ -306,9 +335,12 @@ impl<'a> Js<'a> {
                 "try" => return self.try_statement(),
                 "switch" => return self.switch_statement(),
                 "with" => {
-                    self.bump();
+                    let t = self.bump();
+                    if self.scope.strict {
+                        self.report(Span::new(t.start, t.end), "`with` cannot be used in strict mode");
+                    }
                     let object = self.paren_expr()?;
-                    let body = self.body(false)?;
+                    let body = self.body(Parent::With)?;
                     return Ok(node!(self, WithStatement, s, { object: object, body: body }));
                 }
                 "debugger" => {
@@ -329,7 +361,17 @@ impl<'a> Js<'a> {
         if self.is_ident() && self.peek().0 == ":" {
             let label = self.ident()?;
             self.bump();
-            let body = self.body(true)?;
+            if self.find_label(label).is_some() {
+                let span = self.c.ast.span(label);
+                self.report(span, "Another label around this statement has the same name");
+            }
+            self.labels.push(Label { name: label, start: s, body: self.start(), is_loop: false });
+            let body = self.body(Parent::Label)?;
+            self.labels.pop();
+            if self.ts && matches!(self.c.ast.kind(body), K::FunctionDeclaration | K::VariableDeclaration) {
+                let span = self.c.ast.span(label);
+                self.report(span, "TypeScript does not allow a label on a declaration");
+            }
             return Ok(node!(self, LabeledStatement, s, { label: label, body: body }));
         }
         let e = self.expr()?;
@@ -436,6 +478,9 @@ impl<'a> Js<'a> {
         }
         if let Some(left) = init {
             let of = self.at("of");
+            if is_await && !of {
+                return self.fail("`for await` needs `of`");
+            }
             if of || self.at("in") {
                 if !is_decl {
                     self.cover.truncate(cover);
@@ -456,13 +501,16 @@ impl<'a> Js<'a> {
                 self.bump();
                 let right = if of { self.assign()? } else { self.expr()? };
                 self.expect(")")?;
-                let body = self.body(false)?;
+                let body = self.loop_body(s)?;
                 return Ok(if of {
                     node!(self, ForOfStatement, s, { await: is_await, left: left, right: right, body: body })
                 } else {
                     node!(self, ForInStatement, s, { left: left, right: right, body: body })
                 });
             }
+        }
+        if is_await {
+            return self.fail("`for await` needs `of`");
         }
         if let (true, Some(d)) = (is_decl, init) {
             let list = self.c.ast.raw_list(d, name!("declarations"));
@@ -474,7 +522,7 @@ impl<'a> Js<'a> {
         self.expect(";")?;
         let update = if self.at(")") { None } else { Some(self.expr()?) };
         self.expect(")")?;
-        let body = self.body(false)?;
+        let body = self.loop_body(s)?;
         Ok(node!(self, ForStatement, s, { init: init, test: test, update: update, body: body }))
     }
 
@@ -503,10 +551,18 @@ impl<'a> Js<'a> {
     }
 
     fn switch_statement(&mut self) -> R<NodeId> {
+        let saved = self.scope;
+        let r = self.switch_inner();
+        self.scope = saved;
+        r
+    }
+
+    fn switch_inner(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
         let disc = self.paren_expr()?;
         self.expect("{")?;
+        self.scope.breakable = true;
         let mut cases = self.c.ast.list();
         let mut default = false;
         while !self.at("}") {
@@ -573,15 +629,21 @@ impl<'a> Js<'a> {
                 } else {
                     let ps = self.start();
                     let simple = self.is_ident();
+                    let name = self.c.tok;
                     let (key, computed) = self.prop_key()?;
                     let (shorthand, value) = if self.eat(":") {
                         (false, self.pattern_default()?)
                     } else if !simple {
                         return self.unexpected();
-                    } else if self.eat("=") {
+                    } else if self.at("=") {
+                        self.check_name(name);
+                        self.check_target(key);
+                        self.bump();
                         let right = self.bracketed(Self::assign)?;
                         (true, node!(self, AssignmentPattern, ps, { left: key, right: right }))
                     } else {
+                        self.check_name(name);
+                        self.check_target(key);
                         (true, key)
                     };
                     v.push(node!(self, Property, ps, {
@@ -594,7 +656,9 @@ impl<'a> Js<'a> {
             self.expect("}")?;
             return Ok(node!(self, ObjectPattern, s, { properties: v }));
         }
-        self.ident()
+        let id = self.ident()?;
+        self.check_target(id);
+        Ok(id)
     }
 
     fn rest_pattern(&mut self) -> R<NodeId> {
@@ -629,6 +693,7 @@ impl<'a> Js<'a> {
     /// A parenthesised formal parameter list.
     pub(super) fn params(&mut self) -> R<Vec<NodeId>> {
         self.expect("(")?;
+        let no_suspend = std::mem::replace(&mut self.scope.no_suspend, true);
         let mut v = self.c.ast.list();
         while !self.at(")") {
             let p = self.param()?;
@@ -641,6 +706,7 @@ impl<'a> Js<'a> {
                 break;
             }
         }
+        self.scope.no_suspend = no_suspend;
         self.expect(")")?;
         Ok(v)
     }
@@ -705,8 +771,12 @@ impl<'a> Js<'a> {
         } else {
             self.in_function(is_async, is_gen, |p| p.ident().map(Some))?
         };
+        if let Some(id) = id {
+            self.check_target(id);
+        }
         let tp = self.type_params()?;
-        let (params, ret, body) = self.fn_rest(is_async, is_gen, decl)?;
+        let scope = Scope { new_target: true, super_property: false, super_call: false, no_arguments: false, ..self.scope };
+        let (params, ret, body) = self.fn_rest(is_async, is_gen, decl, scope, id)?;
         Ok(match body {
             None => node!(self, TSDeclareFunction, s, {
                 id: id, expression: false, generator: is_gen, async: is_async,
@@ -720,9 +790,18 @@ impl<'a> Js<'a> {
         })
     }
 
+    /// Parameters, return type and body, with `scope` saying what the function may contain.
     #[allow(clippy::type_complexity)]
-    fn fn_rest(&mut self, is_async: bool, is_gen: bool, bodiless: bool) -> R<(Vec<NodeId>, Option<NodeId>, Option<NodeId>)> {
+    fn fn_rest(
+        &mut self,
+        is_async: bool,
+        is_gen: bool,
+        bodiless: bool,
+        scope: Scope,
+        name: Option<NodeId>,
+    ) -> R<(Vec<NodeId>, Option<NodeId>, Option<NodeId>)> {
         self.in_function(is_async, is_gen, |p| {
+            p.scope = scope.function(p.labels.len());
             let params = p.params()?;
             let ret = if p.ts && p.at(":") { Some(p.return_annotation()?) } else { None };
             if bodiless && p.ts && !p.at("{") {
@@ -730,19 +809,21 @@ impl<'a> Js<'a> {
                 return Ok((params, ret, None));
             }
             let body = p.fn_block()?;
+            p.check_directive(name, &params, scope.strict);
             Ok((params, ret, Some(body)))
         })
     }
 
     /// Parameters and body of an object-literal method.
     pub(super) fn method_fn(&mut self, is_async: bool, is_gen: bool) -> R<NodeId> {
-        self.method_value(is_async, is_gen, false)
+        self.method_value(is_async, is_gen, false, false)
     }
 
-    fn method_value(&mut self, is_async: bool, is_gen: bool, bodiless: bool) -> R<NodeId> {
+    fn method_value(&mut self, is_async: bool, is_gen: bool, bodiless: bool, super_call: bool) -> R<NodeId> {
         let s = self.start();
         let tp = self.type_params()?;
-        let (params, ret, body) = self.fn_rest(is_async, is_gen, bodiless)?;
+        let scope = Scope { new_target: true, super_property: true, super_call, no_arguments: false, ..self.scope };
+        let (params, ret, body) = self.fn_rest(is_async, is_gen, bodiless, scope, None)?;
         Ok(match body {
             Some(b) => node!(self, FunctionExpression, s, {
                 id: None::<NodeId>, expression: false, generator: is_gen, async: is_async,
@@ -818,8 +899,19 @@ impl<'a> Js<'a> {
     }
 
     pub(super) fn class(&mut self, s: u32, decorators: Vec<NodeId>, decl: bool, is_abstract: bool, declare: bool) -> R<NodeId> {
+        let saved = self.scope;
+        self.scope.strict = true;
+        let r = self.class_inner(s, decorators, decl, is_abstract, declare);
+        self.scope = saved;
+        r
+    }
+
+    fn class_inner(&mut self, s: u32, decorators: Vec<NodeId>, decl: bool, is_abstract: bool, declare: bool) -> R<NodeId> {
         self.expect("class")?;
         let id = if self.is_ident() && !(self.ts && self.at("implements")) { Some(self.ident()?) } else { None };
+        if let Some(id) = id {
+            self.check_target(id);
+        }
         let tp = self.type_params()?;
         let (mut sup, mut sup_args) = (None, None);
         if self.eat("extends") {
@@ -840,7 +932,9 @@ impl<'a> Js<'a> {
         self.expect("{")?;
         let ambient = self.ambient || declare;
         let saved = std::mem::replace(&mut self.ambient, ambient);
+        self.scope.derived = sup.is_some();
         let members = self.bracketed(|p| {
+            let (scope, labels) = (p.scope, p.labels.len());
             let mut v = p.c.ast.list();
             while !p.at("}") && !p.is(Tk::Eof) {
                 if p.eat(";") {
@@ -850,6 +944,8 @@ impl<'a> Js<'a> {
                 match p.member() {
                     Ok(m) => v.push(m),
                     Err(e) => {
+                        p.scope = scope;
+                        p.labels.truncate(labels);
                         if !p.recover(e) {
                             break;
                         }
@@ -860,6 +956,14 @@ impl<'a> Js<'a> {
             Ok(v)
         })?;
         self.ambient = saved;
+        // TypeScript's overloads have several constructors.
+        if !self.ts {
+            let is_constructor = |n: &&NodeId| matches!(self.c.ast.raw(**n, name!("kind")), Some(Raw::Static("constructor")));
+            if let Some(&second) = members.iter().filter(is_constructor).nth(1) {
+                let span = self.c.ast.span(second);
+                self.report(span, "A class can only have one constructor");
+            }
+        }
         self.expect("}")?;
         let body = node!(self, ClassBody, bs, { body: members });
         Ok(if decl {
@@ -894,7 +998,10 @@ impl<'a> Js<'a> {
                     if !is_static && self.peek().0 == "{" {
                         self.bump();
                         self.bump();
-                        let body = self.in_function(true, false, |p| Ok(p.statements(false)))?;
+                        let body = self.in_function(true, false, |p| {
+                            p.scope = Scope { no_suspend: true, ..p.scope.initializer() };
+                            Ok(p.statements(false))
+                        })?;
                         self.expect("}")?;
                         return Ok(node!(self, StaticBlock, s, { body: body }));
                     }
@@ -945,7 +1052,7 @@ impl<'a> Js<'a> {
             if ctor {
                 kind = "constructor";
             }
-            let value = self.method_value(is_async, is_gen, true)?;
+            let value = self.method_value(is_async, is_gen, true, ctor && self.scope.derived)?;
             self.accessor_params(kind, value)?;
             return Ok(if is_abstract {
                 node!(self, TSAbstractMethodDefinition, s, {
@@ -966,7 +1073,14 @@ impl<'a> Js<'a> {
         let definite = self.ts && !self.c.tok.nl && self.eat("!");
         let ty = if self.ts && self.at(":") { Some(self.type_annotation()?) } else { None };
         // Initialisers behave like methods: `await` is not allowed in them.
-        let value = if self.eat("=") { Some(self.in_function(false, false, Self::assign)?) } else { None };
+        let value = if self.eat("=") {
+            Some(self.in_function(false, false, |p| {
+                p.scope = p.scope.initializer();
+                p.assign()
+            })?)
+        } else {
+            None
+        };
         self.semi()?;
         macro_rules! field {
             ($k:ident) => {
@@ -1047,6 +1161,12 @@ impl<'a> Js<'a> {
         is_mod
     }
 
+    fn check_import(&mut self, local: NodeId) {
+        if !self.ts {
+            self.check_target(local);
+        }
+    }
+
     fn import(&mut self) -> R<NodeId> {
         let s = self.start();
         self.require_module(s);
@@ -1081,6 +1201,7 @@ impl<'a> Js<'a> {
                 let r = self.import_equals(s, local, kind)?;
                 return Ok(r);
             }
+            self.check_import(local);
             specs.push(node!(self, ImportDefaultSpecifier, is, { local: local }));
             if !self.at("from") {
                 self.expect(",")?;
@@ -1093,20 +1214,24 @@ impl<'a> Js<'a> {
         if self.eat("*") {
             self.expect("as")?;
             let local = self.ident()?;
+            self.check_import(local);
             specs.push(node!(self, ImportNamespaceSpecifier, ns, { local: local }));
         } else if self.eat("{") {
             while !self.at("}") {
                 let is = self.start();
                 let ty = self.type_modifier();
                 let plain = self.is_ident();
+                let name = self.c.tok;
                 let imported = self.module_name()?;
                 let local = if self.eat("as") {
                     self.ident()?
                 } else if plain {
+                    self.check_name(name);
                     imported
                 } else {
                     return self.fail("This import needs a local name (`as name`)");
                 };
+                self.check_import(local);
                 specs.push(node!(self, ImportSpecifier, is, {
                     imported: imported, local: local, importKind: Opt(ty.then_some("type")) }));
                 if !self.eat(",") {
@@ -1220,7 +1345,7 @@ impl<'a> Js<'a> {
             while !self.at("}") {
                 let es = self.start();
                 let ty = self.type_modifier();
-                if !self.is_ident() && needs_source.is_none() {
+                if (!self.is_ident() || (!self.ts && self.is_strict_word(self.c.tok))) && needs_source.is_none() {
                     needs_source = Some(Span::new(es, self.c.tok.end));
                 }
                 let local = self.module_name()?;

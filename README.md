@@ -90,8 +90,10 @@ Eclipse JDT for Java and Prism for Ruby. To see them for some code, print its tr
 
 ## Limits
 
-- It checks syntax, not meaning. Types, duplicate or undefined names, `break` outside a loop, strict-mode names and what
-  is inside a regular expression are not checked, although JavaScript engines report most of these before running code.
+- It checks syntax, not meaning. Types and duplicate or undefined names are not checked, although JavaScript engines
+  report some of these before running code. The names of Unicode properties in regular expressions are not either.
+- `.js` files are parsed as modules, which are always in strict mode. Use `with_module(false)` for older scripts. The
+  command-line tool tries both.
 - Some unlikely combinations of Ruby calls without parentheses are accepted, although Ruby rejects them.
 - A few invalid Rust literals and pre-2018 parameters are accepted, such as `fn f(&mutself)`.
 - Fields are looked up by name at run time. Unlike oxc there is no struct per node type, so the compiler does not catch

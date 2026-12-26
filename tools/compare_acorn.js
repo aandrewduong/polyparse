@@ -38,7 +38,7 @@ for (const mode of ['module', 'script']) {
     const text = fs.readFileSync(f, 'utf8');
     if (text.charCodeAt(0) === 0xfeff || text.includes('\ufffd')) continue;
     let ast, err;
-    try { ast = acorn.parse(text, { ecmaVersion: 'latest', sourceType: mode, allowReturnOutsideFunction: true, allowHashBang: true }); }
+    try { ast = acorn.parse(text, { ecmaVersion: 'latest', sourceType: mode, allowReturnOutsideFunction: mode === 'script', allowHashBang: true }); }
     catch (e) { err = e.message; }
     if (mode === 'module' ? ast || /\b(import|export)\b/.test(text) : !ast || !/^\s*(import|export)\b/m.test(text)) batch.push({ f, ast, err });
     if (batch.length === 200) flush();

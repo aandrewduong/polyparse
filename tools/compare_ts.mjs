@@ -1,7 +1,8 @@
 // Compares polyparse with the TypeScript compiler: which files are accepted,
 // and the kind and position of every node both trees represent alike.
 // Usage: node tools/compare_ts.mjs <typescript 7.1 package folder> <tsc program> <dir> [max files] [--grammar]
-//   --grammar  also count the grammar errors that TypeScript's checker reports, not its parser
+//   --grammar  also count the grammar errors that TypeScript's checker reports, not its parser.
+//              Needed for strict mode, jumps, regular expressions and other rules of src/js/early.rs.
 import fs from 'node:fs';
 import path from 'node:path';
 import { spawnSync } from 'node:child_process';
@@ -41,6 +42,9 @@ for (const [k, v] of Object.entries(same)) {
   if (SyntaxKind[k] === undefined) throw new Error('no such kind: ' + k);
   kinds.set(SyntaxKind[k], v);
 }
+// Syntax errors outside the range 1000 to 1999: assignment targets, `super`, `yield` and `await` in
+// parameters, `import.x`, `new.target`, and `delete`.
+const laterCodes = new Set([2335, 2337, 2357, 2364, 2462, 2487, 2523, 2524, 2660, 2777, 2779, 17012, 17013, 18011]);
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'target/release/examples/dump');
 const stats = { same: 0, bothReject: 0, weReject: 0, weAccept: 0, differ: 0, nodes: 0 };
 let shown = 0;
@@ -54,7 +58,7 @@ for (let i = 0; i < files.length; i += 100) {
   const errors = new Map();
   const found = [...program.getSyntacticDiagnostics()];
   // Codes from 1000 to 1999 are about syntax, whichever part of the compiler reports them.
-  if (grammar) found.push(...program.getSemanticDiagnostics().filter((d) => d.code < 2000));
+  if (grammar) found.push(...program.getSemanticDiagnostics().filter((d) => d.code < 2000 || laterCodes.has(d.code)));
   for (const d of found) if (!errors.has(path.resolve(d.fileName))) errors.set(path.resolve(d.fileName), d);
   let from = 0;
   while (from < r.stdout.length) {

@@ -111,7 +111,8 @@ impl<'a> Js<'a> {
     fn assign_inner(&mut self) -> R<NodeId> {
         let s = self.start();
         if self.at("yield") && self.in_gen {
-            self.bump();
+            let t = self.bump();
+            self.check_suspend(Span::new(t.start, t.end));
             let delegate = !self.c.tok.nl && self.eat("*");
             let has_arg = delegate || !(self.c.tok.nl || self.is(Tk::Eof) || self.at_any(&[")", "]", "}", ",", ";", ":", "in", "of"]));
             let argument = if has_arg { Some(self.assign()?) } else { None };
@@ -133,6 +134,9 @@ impl<'a> Js<'a> {
             } else {
                 self.simple_target(left)?;
             }
+            if self.ts && self.c.ast.span(left).start == s {
+                self.check_target(left);
+            }
             self.bump();
             let right = self.assign()?;
             return Ok(node!(self, AssignmentExpression, s, { operator: op, left: left, right: right }));
@@ -142,6 +146,11 @@ impl<'a> Js<'a> {
 
     fn simple_target(&mut self, id: NodeId) -> R<()> {
         match self.c.ast.kind(id) {
+            // TypeScript only checks plain assignments, not patterns.
+            K::Identifier if !self.ts => {
+                self.check_target(id);
+                Ok(())
+            }
             K::Identifier | K::MemberExpression => Ok(()),
             K::TSNonNullExpression | K::TSAsExpression | K::TSSatisfiesExpression | K::TSTypeAssertion => {
                 let e = self.c.ast.raw_node(id, name!("expression")).unwrap();
@@ -254,6 +263,7 @@ impl<'a> Js<'a> {
             let (next, t) = self.peek();
             if next == "=>" && !t.nl {
                 let id = self.ident()?;
+                self.check_target(id);
                 return self.arrow_body(s, false, None, vec![id], None).map(Some);
             }
             if !is_async || t.nl {
@@ -267,6 +277,7 @@ impl<'a> Js<'a> {
                         if !p.at("=>") || p.c.tok.nl {
                             return p.unexpected();
                         }
+                        p.check_target(id);
                         Ok(id)
                     })
                     .map(|id| self.arrow_body(s, true, None, vec![id], None))
@@ -331,9 +342,12 @@ impl<'a> Js<'a> {
         self.expect("=>")?;
         let no_in = self.no_in;
         let in_cond = self.in_cond;
+        let was_strict = self.scope.strict;
         let (expression, body) = self.in_function(is_async, false, |p| {
             if p.at("{") {
-                Ok((false, p.fn_block()?))
+                let body = p.fn_block()?;
+                p.check_directive(None, &params, was_strict);
+                Ok((false, body))
             } else {
                 p.no_in = no_in;
                 p.in_cond = in_cond;
@@ -445,6 +459,9 @@ impl<'a> Js<'a> {
                     self.bump();
                     let arg = self.nest(Self::unary)?;
                     self.simple_target(arg)?;
+                    if self.ts {
+                        self.check_target(arg);
+                    }
                     return Ok(node!(self, UpdateExpression, s, { operator: op, prefix: true, argument: arg }));
                 }
                 "<" if self.ts && !self.jsx => {
@@ -466,7 +483,8 @@ impl<'a> Js<'a> {
             Tk::Word => match t {
                 "typeof" | "void" | "delete" => return self.unary_op(),
                 "await" if self.in_async => {
-                    self.bump();
+                    let t = self.bump();
+                    self.check_suspend(Span::new(t.start, t.end));
                     let arg = self.nest(Self::unary)?;
                     return Ok(node!(self, AwaitExpression, s, { argument: arg }));
                 }
@@ -477,6 +495,9 @@ impl<'a> Js<'a> {
         let e = self.lhs()?;
         if self.at_any(&["++", "--"]) && !self.c.tok.nl {
             self.simple_target(e)?;
+            if self.ts {
+                self.check_target(e);
+            }
             let op = Self::static_text(self.text());
             self.bump();
             return Ok(node!(self, UpdateExpression, s, { operator: op, prefix: false, argument: e }));
@@ -488,7 +509,11 @@ impl<'a> Js<'a> {
         let s = self.start();
         let op = Self::static_text(self.text());
         self.bump();
+        let start = self.start();
         let arg = self.nest(Self::unary)?;
+        if op == "delete" {
+            self.check_delete(arg, start);
+        }
         Ok(node!(self, UnaryExpression, s, { operator: op, prefix: true, argument: arg }))
     }
 
@@ -620,6 +645,7 @@ impl<'a> Js<'a> {
         if !self.is_ident() {
             return self.fail(format!("Expected an identifier but found {}", self.found()));
         }
+        self.check_name(self.c.tok);
         self.name()
     }
 
@@ -657,6 +683,9 @@ impl<'a> Js<'a> {
                 return self.unexpected();
             }
             let property = self.name()?;
+            if !self.scope.new_target {
+                self.report(Span::new(s, self.c.prev_end), "`new.target` can only be used in a function");
+            }
             return Ok(node!(self, MetaProperty, s, { meta: meta, property: property }));
         }
         let cs = self.start();
@@ -681,6 +710,7 @@ impl<'a> Js<'a> {
                 let t = self.bump();
                 let span = Span::new(t.start, t.end);
                 let raw = self.c.slice(t.start, t.end);
+                self.check_octal(span, raw);
                 if let Some(d) = raw.strip_suffix('n') {
                     let big = d.replace('_', "");
                     return Ok(node!(self, Literal, s, { value: None::<bool>, raw: span, bigint: big }));
@@ -708,6 +738,8 @@ impl<'a> Js<'a> {
                         || (flags.contains('u') && flags.contains('v'))
                     {
                         self.report(Span::new(end + 1, self.c.tok.end), "Invalid regular expression flags");
+                    } else if let Err(e) = regex::check(self.c.slice(s + 1, end), flags, self.ts) {
+                        self.report(Span::new(s + 1 + e.span.start, s + 1 + e.span.end), e.message);
                     }
                     let t = self.bump();
                     let regex = node!(self, Record, s, { pattern: Span::new(s + 1, end), flags: Span::new(end + 1, t.end) });
@@ -741,6 +773,14 @@ impl<'a> Js<'a> {
                     if !self.at_any(&["(", ".", "["]) {
                         return self.fail("`super` must be called or accessed");
                     }
+                    if self.at("(") && !self.scope.super_call {
+                        self.report(
+                            Span::new(s, self.c.prev_end),
+                            "`super()` can only be called in the constructor of a class that extends another",
+                        );
+                    } else if !self.at("(") && !self.scope.super_property {
+                        self.report(Span::new(s, self.c.prev_end), "`super` can only be used in a method");
+                    }
                     Ok(node!(self, Super, s, {}))
                 }
                 "null" => {
@@ -769,6 +809,9 @@ impl<'a> Js<'a> {
                 return self.unexpected();
             }
             let property = self.name()?;
+            if !self.module && !self.ts {
+                self.report(Span::new(s, self.c.prev_end), "`import.meta` can only be used in a module");
+            }
             return Ok(node!(self, MetaProperty, s, { meta: meta, property: property }));
         }
         self.expect("(")?;
@@ -792,6 +835,7 @@ impl<'a> Js<'a> {
         if !text.contains('\\') {
             return Ok(node!(self, Literal, t.start, { value: body, raw: raw }));
         }
+        self.check_octal(raw, self.c.slice(raw.start, raw.end));
         let value = cook(text, false);
         if value.is_none() {
             self.report(raw, "Invalid escape sequence in string");
@@ -870,7 +914,13 @@ impl<'a> Js<'a> {
         self.bump();
         let list = self.bracketed(|p| {
             let mut v = p.c.ast.list();
+            let mut has_prototype = false;
             while !p.at("}") {
+                let t = p.c.tok;
+                let proto = matches!(p.text(), "__proto__" | "\"__proto__\"" | "'__proto__'") && p.peek().0 == ":";
+                if proto && std::mem::replace(&mut has_prototype, true) {
+                    p.cover.push((t.start, "An object can only have one `__proto__`"));
+                }
                 v.push(if p.at("...") { p.spread_or_assign()? } else { p.property()? });
                 if !p.eat(",") {
                     break;
@@ -901,6 +951,7 @@ impl<'a> Js<'a> {
             self.bump();
         }
         let simple = self.is_ident();
+        let name = self.c.tok;
         let (key, computed) = self.prop_key()?;
         if self.at("(") || (self.ts && self.at("<")) {
             let value = self.method_fn(is_async, is_gen)?;
@@ -919,9 +970,13 @@ impl<'a> Js<'a> {
         if !simple {
             return self.unexpected();
         }
+        self.check_name(name);
         let mut value = key;
         if self.at("=") {
-            self.cover.push(self.start());
+            self.cover.push((self.start(), "Default values are only allowed in destructuring patterns"));
+            if !self.ts {
+                self.check_target(key);
+            }
             self.bump();
             let right = self.assign()?;
             value = node!(self, AssignmentPattern, s, { left: key, right: right });

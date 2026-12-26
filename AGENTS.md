@@ -10,6 +10,7 @@ polyparse is one crate with no dependencies. Keep it that way: no crates, no `un
 | `src/ast.rs` | The tree: flat vectors of nodes, 12-byte properties and lists |
 | `src/common.rs` | Shared lexer state, the `node!` macro and token helpers |
 | `src/js/`, `src/python.rs`, `src/java.rs`, `src/rust.rs`, `src/ruby.rs`, `src/go.rs` | One recursive-descent parser each |
+| `src/js/early.rs`, `src/js/regex.rs` | Rules that depend on context, such as strict mode, and the inside of regular expressions |
 | `src/kind.rs` | Generated node kinds and field names. Never edit it by hand. |
 | `src/main.rs` | The command line tool |
 | `examples/dump.rs` | Prints trees as JSON for the comparison scripts |
@@ -57,6 +58,8 @@ the script again after the fix. Each one explains its usage at the top and needs
 - Rejecting valid code is worse than accepting broken code. After adding a rule, run the script on a whole library.
 - A script may smooth over a naming difference between the two trees. It must not hide a difference in structure.
 - Add a case to `tests/syntax.rs` for code to accept or reject, or `tests/tree.rs` for the shape of a tree.
+- For JavaScript, V8 and acorn decide. For TypeScript, `tsc` does, even where engines differ. Run `compare_ts.mjs` with
+  `--grammar` after changing `src/js/early.rs`, as `tsc` reports most of those errors in its checker.
 - When adding a language, add a sample to `tests/robust.rs`, which feeds every sample to every parser.
 
 ## Writing parser code
@@ -81,7 +84,8 @@ of `examples/dump.rs` from before and after: it should be identical, for broken 
 - Start a list of nodes with `c.ast.list()`, which reuses memory, unless it is usually empty and then dropped.
 - `raw` and `set` take `name!("field")`, which is resolved while compiling.
 - Profile first. Of the ideas that sounded good, skipping eight spaces at a time and avoiding the second parse of
-  CommonJS files gained nothing.
+  CommonJS files gained nothing. Neither did keeping the token that `peek` found, although a fifth of all lexing on
+  `.d.ts` files is for `peek`.
 
 ## Benchmark claims
 

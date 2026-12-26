@@ -75,6 +75,106 @@ fn javascript() {
     );
 }
 
+/// Rules that JavaScript engines check before running anything.
+#[test]
+fn javascript_early_errors() {
+    let module = lang(Language::JavaScript);
+    let script = module.with_module(false);
+    for t in [module, script] {
+        accept(t, &[
+            "a: b: for (;;) { switch (1) { case 1: continue a; default: break; } }",
+            "a: { (function () { a: ; })(); break a } a: ;",
+            "class A extends B { constructor(x = super()) { (() => super.y)() } z = () => super.z; static { new.target } }",
+            "x = { m() { return super.a }, get b() { return super.b }, eval: 1, static: 2 }; x.let; class C { static static() {} yield() {} }",
+            "class A { x = { arguments: 1 }; y = function () { return arguments } }",
+            "function f(a) { 'use strict'; function g(b = 1) {} } function h(x = new.target) {}",
+            "function* g() { function f() {} (x = yield); yield (y) => 1 } async function h(x = async () => await 1) {}",
+            "x = { __proto__: 1, ['__proto__']: 2, __proto__() {} }; ({ __proto__: a, __proto__: b } = {})",
+            "'\\0 \\x01 \\\\1'; 0.5; 0; delete x.y; eval('x'); typeof arguments",
+            r"/^(?:\d+|[^\]\\]*)$/; /{{(.+?)}}/; /\p{L}\_[\-\_]\</; /(?<y>\d)-\k<y>/; /(?<a>)|(?<a>)/; /\1(a)\2/",
+            r"/[\p{L}--[[a-z]&&[^aeiou]]--\q{ab|c}]/v; /\u{1f600}[😀-😁]/u; /(?i-m:a)(?=b)*/; /a{1/; /]/; /[\d-x]/; /[]/; /[^]/",
+        ]);
+        reject(
+            t,
+            &[
+                "break",
+                "switch (1) { case 1: continue }",
+                "a: { continue a }",
+                "for (;;) { () => { break } }",
+                "a: for (;;) { function f() { break a } }",
+                "a: { a: ; }",
+                "super.x",
+                "function f() { super.x }",
+                "class A { constructor() { super() } }",
+                "class A extends B { m() { super() } }",
+                "() => new.target",
+                "class A { x = () => arguments }",
+                "class A { static { await 1 } }",
+                "class A { static { return } }",
+                "class A { constructor() {} constructor() {} }",
+                "class A { #x; m() { delete this.#x } }",
+                "class implements {}",
+                "class A { m() { with (a) b } }",
+                "function* g(x = yield) {}",
+                "async (x = await 1) => 1",
+                "async () => { for await (x in y) ; }",
+                "function f(a = 1) { 'use strict' }",
+                "function f(eval) { 'use strict' }",
+                "function public() { 'use strict' }",
+                "function f() { 'a'; 'use strict'; 010 }",
+                "while (1) a: function f() {}",
+                "x = { __proto__: 1, '__proto__': 2 }",
+                "/(/",
+                "/)/",
+                "/a**/",
+                "/{1}/",
+                "/a{2,1}/",
+                "/[b-a]/",
+                "/[😀-😁]/",
+                "/(?<a>)(?<a>)/",
+                "/(?<a>)\\k<b>/",
+                "/(?<=a)*/",
+                "/(?-:a)/",
+                "/(?=a)*/u",
+                "/\\-/u",
+                "/\\1/u",
+                "/]/u",
+                "/\\u{110000}/u",
+                "/\\P{RGI_Emoji}/v",
+                "/[a--b&&c]/v",
+                "/[^\\q{ab}]/v",
+                "/[(]/v",
+            ],
+        );
+    }
+    // Strict mode, which modules are always in.
+    let strict = [
+        "var package",
+        "let.x = 1",
+        "x = { static }",
+        "yield: 1",
+        "eval = 1",
+        "arguments++",
+        "[eval] = x",
+        "({ x: arguments = 1 } = y)",
+        "(eval) => 1",
+        "try {} catch (eval) {}",
+        "delete x",
+        "with (a) b",
+        "010",
+        "09.5",
+        "'\\1'",
+        "if (1) function f() {}",
+        "function f() { var await }",
+    ];
+    accept(script, &strict);
+    reject(module, &strict);
+    // Node wraps scripts in a function.
+    accept(script, &["return"]);
+    reject(module, &["return", "import { static } from 'a'", "import eval from 'a'", "export { let }"]);
+    reject(script, &["import.meta"]);
+}
+
 #[test]
 fn typescript() {
     let t = lang(Language::TypeScript);
@@ -97,6 +197,8 @@ fn typescript() {
         "x = y as any as Array<Array<Array<number>>>; a?.b!.c; let v = a! + b",
         "type Equal<T, U> = (<V>() => V extends T ? 1 : 2) extends <V>() => V extends U ? 1 : 2 ? true : false",
         "type A<T> = T extends abstract new () => T extends 1 ? 2 : 3 ? 4 : 5; type B<T> = T extends (x: T) => x is T extends 1 ? 2 : 3 ? 4 : 5",
+        "declare var package: any; declare function f(eval: any): any; interface A { static: any; let(): void } enum E { package }",
+        "type A<T> = T extends (x: [T extends 1 ? 2 : 3]) => T ? 4 : 5; type B<T,> = [T,]; class C { x = arguments }",
         "type A<T> = T extends () => infer R extends string ? 2 : 3 ? 4 : 5; type B<T> = T extends () => (infer R extends string) ? 4 : 5",
     ]);
     accept(t.with_jsx(true), &["const a = <A<string> b={c}>{d as e}</A>; const f = <T,>(x: T) => <div>{x}</div>"]);
@@ -111,6 +213,14 @@ fn typescript() {
             "function f(x: string { }",
             "let a: Array<number = 1",
             "type A<T> = T extends () => infer R extends string ? 4 : 5;",
+            "type A<T> = T extends (x: T extends 1 ? 2 : 3) => T ? 4 : 5;",
+            "type A = B<C,>;",
+            "let x: public;",
+            "interface package {}",
+            "if (a) ;",
+            "a: function f() {}",
+            "eval = 1",
+            "/\\1/",
         ],
     );
 }

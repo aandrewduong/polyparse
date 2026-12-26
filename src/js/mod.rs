@@ -1,13 +1,16 @@
 //! JavaScript, TypeScript, JSX and TSX. Produces ESTree / TS-ESTree shaped nodes.
 
+mod early;
 mod expr;
 mod jsx;
 mod lexer;
+mod regex;
 mod stmt;
 mod ts;
 
 use crate::common::*;
 use crate::{Diagnostic, JsOptions, Span};
+use early::{Label, Scope};
 use std::collections::HashSet;
 
 pub(crate) struct Js<'a> {
@@ -19,7 +22,10 @@ pub(crate) struct Js<'a> {
     ambient: bool,
     in_async: bool,
     in_gen: bool,
-    in_fn: bool,
+    scope: Scope,
+    labels: Vec<Label>,
+    /// The next statements may start with directives.
+    prologue: bool,
     no_in: bool,
     no_cond_type: bool,
     /// Parsing the middle operand of `a ? b : c`.
@@ -34,8 +40,8 @@ pub(crate) struct Js<'a> {
     paren: HashSet<u32>,
     /// At the top level of a module or namespace, where `import` and `export` may appear.
     top: bool,
-    /// Offsets of `{a = 1}` shorthands awaiting reinterpretation as patterns.
-    cover: Vec<u32>,
+    /// What is only allowed in patterns, such as `{a = 1}`, awaiting reinterpretation as one.
+    cover: Vec<(u32, &'static str)>,
 }
 
 pub(crate) fn parse<'a>(src: &'a str, stack: u32, o: JsOptions) -> Core<'a> {
@@ -47,7 +53,10 @@ pub(crate) fn parse<'a>(src: &'a str, stack: u32, o: JsOptions) -> Core<'a> {
         ambient: o.definition,
         in_async: o.module,
         in_gen: false,
-        in_fn: false,
+        // TypeScript code is always strict.
+        scope: Scope { strict: o.module || o.typescript, ..Scope::default() },
+        labels: Vec::new(),
+        prologue: false,
         no_in: false,
         no_cond_type: false,
         in_cond: false,
@@ -93,11 +102,13 @@ impl<'a> Js<'a> {
 
     /// Runs `f` with function-level context replaced.
     fn in_function<T>(&mut self, is_async: bool, is_gen: bool, f: impl FnOnce(&mut Self) -> R<T>) -> R<T> {
-        let saved = (self.in_async, self.in_gen, self.in_fn, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type);
-        (self.in_async, self.in_gen, self.in_fn) = (is_async, is_gen, true);
+        let saved = (self.in_async, self.in_gen, self.scope, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type);
+        let labels = self.labels.len();
+        (self.in_async, self.in_gen, self.scope) = (is_async, is_gen, self.scope.function(labels));
         (self.no_in, self.in_cond, self.no_type_args, self.no_cond_type) = (false, false, false, false);
         let r = f(self);
-        (self.in_async, self.in_gen, self.in_fn, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type) = saved;
+        (self.in_async, self.in_gen, self.scope, self.no_in, self.in_cond, self.no_type_args, self.no_cond_type) = saved;
+        self.labels.truncate(labels);
         r
     }
 
@@ -114,12 +125,14 @@ impl<'a> Js<'a> {
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> Option<T> {
         let m = self.c.mark();
         let cover = self.cover.len();
-        let depth = self.c.depth;
+        let (depth, scope, labels) = (self.c.depth, self.scope, self.labels.len());
         match f(self) {
             Ok(v) => Some(v),
             Err(_) => {
                 self.c.reset(m);
                 self.c.depth = depth;
+                self.scope = scope;
+                self.labels.truncate(labels);
                 self.cover.truncate(cover);
                 None
             }

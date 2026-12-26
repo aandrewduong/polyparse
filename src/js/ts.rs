@@ -76,7 +76,9 @@ impl<'a> Js<'a> {
                     return Ok(None);
                 }
                 self.bump();
-                match n {
+                // Nothing here runs, so strict mode does not matter.
+                let strict = std::mem::replace(&mut self.scope.strict, false);
+                let declaration = match n {
                     "const" if self.peek().0 == "enum" => {
                         self.bump();
                         self.ts_enum(s, true, true)?
@@ -92,7 +94,9 @@ impl<'a> Js<'a> {
                         Some(d) => d,
                         None => return self.unexpected(),
                     },
-                }
+                };
+                self.scope.strict = strict;
+                declaration
             }
             _ => {
                 let kind = match t {
@@ -107,6 +111,7 @@ impl<'a> Js<'a> {
                     self.string_lit()?
                 } else {
                     let is = self.start();
+                    self.check_name(self.c.tok);
                     let mut id = self.name()?;
                     while self.eat(".") {
                         let right = self.name()?;
@@ -220,8 +225,12 @@ impl<'a> Js<'a> {
         let mut v = self.c.ast.list();
         while !self.at_gt() {
             v.push(self.fresh_ty()?);
+            let comma = self.start();
             if !self.eat(",") {
                 break;
+            }
+            if self.at_gt() {
+                self.report(Span::new(comma, comma + 1), "Type arguments cannot end with a comma");
             }
         }
         if v.is_empty() {
@@ -240,7 +249,7 @@ impl<'a> Js<'a> {
     pub(super) fn type_annotation(&mut self) -> R<NodeId> {
         let s = self.start();
         self.expect(":")?;
-        let ty = self.fresh_ty()?;
+        let ty = self.ty()?;
         Ok(node!(self, TSTypeAnnotation, s, { typeAnnotation: ty }))
     }
 
@@ -327,7 +336,7 @@ impl<'a> Js<'a> {
                 return Ok(None);
             }
             let head = self.attempt(|p| {
-                let params = p.in_function(false, false, Self::params)?;
+                let params = p.function_type_params()?;
                 if p.at("=>") {
                     Ok(params)
                 } else {
@@ -343,8 +352,17 @@ impl<'a> Js<'a> {
             return Ok(None);
         }
         let tp = self.type_params()?;
-        let params = self.in_function(false, false, Self::params)?;
+        let params = self.function_type_params()?;
         self.function_type_rest(s, tp, params, ctor, is_abstract).map(Some)
+    }
+
+    /// After `extends`, conditional types are only allowed in the return type, not here.
+    fn function_type_params(&mut self) -> R<Vec<NodeId>> {
+        let no_cond_type = self.no_cond_type;
+        self.in_function(false, false, |p| {
+            p.no_cond_type = no_cond_type;
+            p.params()
+        })
     }
 
     fn function_type_rest(&mut self, s: u32, tp: Option<NodeId>, params: Vec<NodeId>, ctor: bool, is_abstract: bool) -> R<NodeId> {
@@ -572,6 +590,9 @@ impl<'a> Js<'a> {
         if self.c.tok.keyword && !self.at("this") {
             return self.fail(format!("Expected a type but found {}", self.found()));
         }
+        if self.is_strict_word(self.c.tok) {
+            self.check_name(self.c.tok);
+        }
         let name = self.entity_name()?;
         let ta = if !self.c.tok.nl && self.at_lt() { Some(self.type_args()?) } else { None };
         Ok(node!(self, TSTypeReference, s, { typeName: name, typeArguments: Opt(ta) }))
@@ -714,9 +735,17 @@ impl<'a> Js<'a> {
     fn type_members(&mut self) -> R<Vec<NodeId>> {
         self.expect("{")?;
         let mut v = self.c.ast.list();
+        let saved = std::mem::replace(&mut self.no_cond_type, false);
         while !self.at("}") {
-            v.push(self.nest(Self::type_member)?);
+            match self.nest(Self::type_member) {
+                Ok(m) => v.push(m),
+                Err(e) => {
+                    self.no_cond_type = saved;
+                    return Err(e);
+                }
+            }
         }
+        self.no_cond_type = saved;
         self.bump();
         Ok(v)
     }
