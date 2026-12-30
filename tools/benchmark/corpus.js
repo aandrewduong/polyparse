@@ -23,7 +23,7 @@ const isModule = (text) => {
 function javaSources() {
   const settings = execFileSync('sh', ['-c', 'java -XshowSettings:properties -version 2>&1'], { encoding: 'utf8' });
   const home = /java\.home = (.*)/.exec(settings)[1].trim(), dir = fs.mkdtempSync(path.join(os.tmpdir(), 'polyparse-java-'));
-  execFileSync('unzip', ['-q', path.join(home, 'lib/src.zip'), 'java.base/*', '-d', dir]);
+  execFileSync('unzip', ['-q', path.join(home, 'lib/src.zip'), 'java.base/**', '-d', dir]);
   return dir;
 }
 

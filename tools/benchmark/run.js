@@ -1,8 +1,8 @@
 // Times polyparse and each language's own parser on the same files, one after another, and prints a table.
 // Usage: node tools/benchmark/run.js <folder from corpus.js> [--tsc <tsc program>] [--baseline <older bench program>]
 //          [--seconds <n>] [--json <file for chart.js>]
-// Needs `cargo build --release --examples`, and `/usr/bin/time` from macOS or GNU. Parsers that are not installed are
-// left out.
+// Needs `cargo build --release --examples`, and `/usr/bin/time` from macOS or GNU, or PowerShell 7 on Windows. Parsers
+// that are not installed are left out. On Windows, `--tsc` must be the native tsc.exe, not the script that starts it.
 //
 // - Speed is the fastest pass. CPU time is the average over all passes, on every thread, so javac's includes the JVM's
 //   compiler and garbage collector. Memory is the peak of a whole process that parses one file of about 8 MB.
@@ -17,7 +17,7 @@ const { values: options, positionals: [corpus] } = parseArgs({
   options: { tsc: { type: 'string' }, baseline: { type: 'string' }, json: { type: 'string' }, seconds: { type: 'string', default: '1' } },
 });
 if (!corpus) throw new Error('usage: node run.js <folder from corpus.js> [--tsc <program>] [--baseline <program>] [--seconds <n>] [--json <file>]');
-const ROUNDS = 3, REPORTED_RUNS = 5;
+const ROUNDS = 3, REPORTED_RUNS = process.platform === 'win32' ? 15 : 5;
 // A JIT or a slow parser needs more time than polyparse to show its best.
 const NATIVE_SECONDS = 5 * options.seconds;
 const NAMES = { dts: 'TypeScript, `.d.ts`', ts: 'TypeScript, `.ts`', js: 'JavaScript', java: 'Java', go: 'Go', rs: 'Rust', py: 'Python', rb: 'Ruby' };
@@ -25,10 +25,11 @@ const bench = path.join(__dirname, '../../target/release/examples/bench');
 const here = (f) => path.join(__dirname, f), folder = (l) => path.resolve(corpus, l);
 const filesOf = (l) => fs.readdirSync(folder(l)).map((f) => path.join(folder(l), f));
 const languages = Object.keys(NAMES).filter((l) => fs.existsSync(folder(l)));
+const windows = process.platform === 'win32';
 const built = fs.mkdtempSync(path.join(os.tmpdir(), 'polyparse-bench-'));
 
-function run(program, args, env = {}) {
-  const r = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 2 ** 30, env: { ...process.env, ...env } });
+function run(program, args, env = {}, more = {}) {
+  const r = spawnSync(program, args, { encoding: 'utf8', maxBuffer: 2 ** 30, env: { ...process.env, ...env }, ...more });
   if (r.error) throw r.error;
   return r;
 }
@@ -37,9 +38,14 @@ function build(program, ...args) {
   if (r.status !== 0) throw new Error(`${program} failed: ${r.stderr.trim().split('\n')[0]}`);
 }
 /// Runs a program under `/usr/bin/time`: its output, seconds of CPU time and peak memory in MB.
-function measure(program, args, env) {
+function measure(program, args, env, cwd = process.cwd()) {
+  if (windows) {
+    const r = run('pwsh', ['-NoProfile', '-File', here('time.ps1')], env, { input: JSON.stringify({ program, args, folder: cwd }) });
+    if (r.status !== 0) throw new Error(`${program} failed: ${r.stderr.trim().split('\n')[0]}`);
+    return JSON.parse(r.stdout);
+  }
   const mac = process.platform === 'darwin';
-  const r = run('/usr/bin/time', [mac ? '-l' : '-v', program, ...args], env), output = r.stdout + r.stderr;
+  const r = run('/usr/bin/time', [mac ? '-l' : '-v', program, ...args], env, { cwd }), output = r.stdout + r.stderr;
   const number = (pattern) => {
     const found = pattern.exec(r.stderr);
     if (!found) throw new Error(`${program} failed: ${output.trim().split('\n')[0]}`);
@@ -70,12 +76,16 @@ function harness(language, program, argsFor) {
 /// For compilers that report their own parse time in seconds, found by `pattern`.
 function reported(language, program, args, pattern, env) {
   const files = filesOf(language), mb = files.reduce((n, f) => n + fs.statSync(f).size, 0) / 1e6;
-  let seconds = Infinity, cpu = Infinity;
+  let seconds = Infinity;
+  const cpus = [];
   for (let i = 0; i < REPORTED_RUNS; i++) {
-    const r = measure(program, [...args, ...files], env), found = pattern.exec(r.output);
+    const r = measure(program, [...args, ...files.map((f) => path.basename(f))], env, folder(language)), found = pattern.exec(r.output);
     if (!found) throw new Error('no parse time in the output: ' + r.output.slice(0, 200));
-    [seconds, cpu] = [Math.min(seconds, +found[1]), Math.min(cpu, r.cpu)];
+    seconds = Math.min(seconds, +found[1]);
+    cpus.push(r.cpu);
   }
+  // Windows counts CPU time in steps of 16 ms, so the lowest figure would be too low.
+  const cpu = windows ? cpus.reduce((a, b) => a + b) / cpus.length : Math.min(...cpus);
   const one = fs.existsSync(folder(`${language}-one`)) && measure(program, [...args, ...filesOf(`${language}-one`)], env);
   return { speed: mb / seconds, cpu: cpu / mb, memory: one ? one.memory : undefined };
 }
@@ -101,7 +111,8 @@ const native = {
     },
   },
   rs: {
-    rustc: () => reported('rs', 'rustc', ['--edition', '2024', '--crate-type', 'lib', '-Z', 'parse-crate-root-only', '-Z', 'time-passes'],
+    // rustup's `rustc` starts the real one, which only `/usr/bin/time` would count.
+    rustc: () => reported('rs', windows ? path.join(run('rustc', ['--print', 'sysroot']).stdout.trim(), 'bin/rustc.exe') : 'rustc', ['--edition', '2024', '--crate-type', 'lib', '-Z', 'parse-crate-root-only', '-Z', 'time-passes'],
       /time:\s*([\d.]+);.*parse_crate/, { RUSTC_BOOTSTRAP: '1' }),
   },
   py: { CPython: () => harness('py', 'python3', (...a) => [here('cpython.py'), ...a]) },
@@ -148,4 +159,4 @@ for (const l of languages) {
   }
 }
 fs.rmSync(built, { recursive: true });
-if (options.json) fs.writeFileSync(options.json, JSON.stringify({ cpu: os.cpus()[0].model, results }, null, 2) + '\n');
+if (options.json) fs.writeFileSync(options.json, JSON.stringify({ cpu: os.cpus()[0].model.replace(/ \d+-Core Processor/, '').trim(), results }, null, 2) + '\n');

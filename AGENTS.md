@@ -6,8 +6,8 @@ polyparse is one crate with no dependencies. Keep it that way: no crates, no `un
 
 | Path | Contents |
 | --- | --- |
-| `src/lib.rs` | Public API, `SourceType`, and the retry of deeply nested code on a larger stack |
-| `src/ast.rs` | The tree: flat vectors of nodes, 12-byte properties and lists |
+| `src/lib.rs` | Public API, `SourceType`, the reusable `Parser`, and the retry of deeply nested code on a larger stack |
+| `src/ast.rs` | The tree: flat vectors of nodes, properties packed into 32-bit words, and lists |
 | `src/common.rs` | Shared lexer state, the `node!` macro and token helpers |
 | `src/js/`, `src/python.rs`, `src/java.rs`, `src/rust.rs`, `src/ruby.rs`, `src/go.rs` | One recursive-descent parser each |
 | `src/js/early.rs`, `src/js/regex.rs` | Rules that depend on context, such as strict mode, and the inside of regular expressions |
@@ -27,7 +27,7 @@ cargo test
 ```
 
 Run the generator before `cargo fmt`. A missing field name fails the build with a message that says so.
-The example in `README.md` runs as a doctest.
+The examples in `README.md` run as doctests.
 
 After changing a parser, also search for inputs that crash it, with any number as the seed:
 
@@ -83,10 +83,21 @@ of `examples/dump.rs` from before and after: it should be identical, for broken 
 - Compare tokens with literals through `at`, which compiles to a length check and an integer comparison. Reserved words
   are recognised once, when lexed: use `c.tok.keyword`.
 - Start a list of nodes with `c.ast.list()`, which reuses memory, unless it is usually empty and then dropped.
+- Most properties fit in one word, as small numbers and distances rather than full offsets. `set`, `add` and `set_span` may
+  write a node's properties again elsewhere, so do not use them on nodes older than a `mark` that may be `reset`.
 - `raw` and `set` take `name!("field")`, which is resolved while compiling.
-- Profile first. Of the ideas that sounded good, skipping eight spaces at a time and avoiding the second parse of
-  CommonJS files gained nothing. Neither did keeping the token that `peek` found, although a fifth of all lexing on
-  `.d.ts` files is for `peek`.
+- `Parser` hands the memory of one tree to the next. Clear anything added to `Buffers` in `Ast::new`, or it leaks into the
+  next tree.
+- Profile first. Of the ideas that sounded good, reserving more memory for each tree, skipping eight spaces at a time
+  and avoiding the second parse of CommonJS files gained nothing. Neither did keeping the token that `peek` found,
+  although a fifth of all lexing on `.d.ts` files is for `peek`.
+
+## Packaging
+
+- `include` in `Cargo.toml` lists what is published: the source, one example, the README and the license. Check it with
+  `cargo package --list`.
+- `rust-version` is the oldest supported Rust. Clippy warns about newer library functions, but not about newer syntax.
+- Never run `cargo publish` unless asked: a published version cannot be deleted.
 
 ## Benchmark
 
@@ -96,9 +107,12 @@ node --expose-internals tools/benchmark/corpus.js <new folder> <node_modules fol
 node tools/benchmark/run.js <that folder> --tsc <tsc program> --baseline <bench program of an older build>
 ```
 
-This compares speed, CPU time and peak memory with each native parser, and speed with an older build if given. It takes
-about two minutes. Run nothing else meanwhile, and repeat it before trusting a difference below 3%.
+`bench --reuse` times one `Parser` for all files instead of fresh memory for each.
 
-`benchmark.png` and the figures in `README.md` come from this, on an M2 Pro. To draw the chart again, pass `--json` and
-see `tools/benchmark/chart.js`. Do not change the figures without measuring again, and keep the notes on what each native
-parser's figure includes.
+This compares speed, CPU time and peak memory with each native parser, and speed with an older build if given. It takes
+about two minutes, or four on Windows, where it needs PowerShell 7 and the native `tsc.exe`. Run nothing else meanwhile,
+and repeat it before trusting a difference below 3%.
+
+`benchmark.png` and the figures in `README.md` come from this, on a Ryzen 9 5900X, except where they say M2 Pro. To
+draw the chart again, pass `--json` and see `tools/benchmark/chart.js`. Do not change the figures without measuring
+again, and keep the notes on what each native parser's figure includes.
