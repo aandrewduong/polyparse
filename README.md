@@ -69,8 +69,9 @@ scaled from the measured speed to 10 MB of source. Parse time is the best of sev
 - TypeScript is measured on `lib.dom.d.ts` repeated, which is mostly comments, and the other languages on their own
   standard library.
 
-On 936 ordinary `.ts` files, measured with an earlier build on an Apple M2 Pro, polyparse is 2.2× faster than tsc on
-one thread, and tsc with all its threads is 1.3× faster than single-threaded polyparse.
+On 605 ordinary `.ts` files (10 MB, mostly from the `effect` and `zod` packages), single-threaded polyparse is 7.7× faster
+than tsc on one thread and 2.4× faster than tsc on all threads. tsc counts opening the files as parsing, and polyparse
+does not. With the same source in 8 files, where that matters little, the figures are 6.3× and 1.9×.
 
 To run it yourself, see [AGENTS.md](AGENTS.md#benchmark).
 
