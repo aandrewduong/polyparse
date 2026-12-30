@@ -10,10 +10,12 @@ struct Rs<'a> {
     c: Core<'a>,
     /// In a condition or scrutinee, where `x {` is not a struct literal.
     no_struct: bool,
+    /// Directly inside a trait, where the 2015 edition allows `fn f(u8);`.
+    in_trait: bool,
 }
 
-pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
-    let mut p = Rs { c: Core::new(src, stack), no_struct: false };
+pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
+    let mut p = Rs { c: Core::new(src, stack, buffers), no_struct: false, in_trait: false };
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }
@@ -410,6 +412,7 @@ impl<'a> Rs<'a> {
             match self.c.tok.kind {
                 Tk::Eof => return self.fail("Unclosed delimiter in macro arguments"),
                 Tk::Bad => return self.unexpected(),
+                Tk::Str | Tk::Char if !valid_escapes(self.text()) => return self.fail("Invalid escape sequence"),
                 _ => {}
             }
             match self.text() {
@@ -1352,7 +1355,9 @@ impl<'a> Rs<'a> {
         let wh = self.where_clause()?;
         self.expect("{")?;
         let attrs = [attrs, self.inner_attrs()?].concat();
+        let saved = std::mem::replace(&mut self.in_trait, true);
         let items = self.items(false);
+        self.in_trait = saved;
         self.expect("}")?;
         Ok(node!(self, ItemTrait, s, {
             attrs: attrs, vis: vis, restriction: Opt(q.restriction), const: Opt(q.is_const), unsafe: q.is_unsafe, auto: Opt(auto), name: name, generics: generics,
@@ -1396,11 +1401,19 @@ impl<'a> Rs<'a> {
     }
 
     fn item_fn(&mut self, s: u32, attrs: Vec<NodeId>, vis: Option<NodeId>, q: FnQualifiers) -> R<NodeId> {
+        // Functions inside this one are not in the trait.
+        let in_trait = std::mem::take(&mut self.in_trait);
+        let r = self.item_fn_inner(s, attrs, vis, q, in_trait);
+        self.in_trait = in_trait;
+        r
+    }
+
+    fn item_fn_inner(&mut self, s: u32, attrs: Vec<NodeId>, vis: Option<NodeId>, q: FnQualifiers, in_trait: bool) -> R<NodeId> {
         self.expect("fn")?;
         let name = self.name()?;
         let generics = self.generics()?;
         self.expect("(")?;
-        let inputs = self.list(")", Self::fn_arg)?;
+        let inputs = self.list(")", |p| p.fn_arg(in_trait))?;
         let output = if self.eat("->") { Some(self.ty()?) } else { None };
         let wh = self.where_clause()?;
         let mut attrs = attrs;
@@ -1417,7 +1430,7 @@ impl<'a> Rs<'a> {
             safe: Opt(q.safe), abi: q.abi, name: name, generics: generics, inputs: inputs, output: output, whereClause: Opt(wh), body: body }))
     }
 
-    fn fn_arg(&mut self) -> R<NodeId> {
+    fn fn_arg(&mut self, in_trait: bool) -> R<NodeId> {
         let s = self.start();
         let attrs = self.attrs()?;
         // `self`, `mut self`, `&self`, `&'a mut self`, `self: T`.
@@ -1443,6 +1456,10 @@ impl<'a> Rs<'a> {
             }
             let ty = self.ty()?;
             return Ok(node!(self, FnArg, s, { attrs: Opt(attrs), pat: pat?, ty: ty }));
+        }
+        if !in_trait {
+            pat?;
+            return self.fail(format!("Expected `:` and a type but found {}", self.found()));
         }
         self.c.reset(m);
         let ty = self.ty()?;
@@ -2306,7 +2323,9 @@ impl<'a> Rs<'a> {
             Tk::Char => {
                 let byte = text.starts_with('b');
                 let end = text.rfind('\'').unwrap();
-                let Some(v) = unescape(&text[1 + usize::from(byte)..end], byte) else { return bad("Invalid escape sequence") };
+                let Some(v) = unescape(&text[1 + usize::from(byte)..end], if byte { "b" } else { "" }) else {
+                    return bad("Invalid escape sequence");
+                };
                 if v.chars().count() != 1 {
                     return bad("Character literals must contain exactly one character");
                 }
@@ -2322,7 +2341,7 @@ impl<'a> Rs<'a> {
                 let body = &text[q + 1..end];
                 let is_raw = prefix.contains('r');
                 let bytes = prefix.starts_with('b');
-                let v = if is_raw { Some(body.replace("\r\n", "\n")) } else { unescape(body, !prefix.is_empty()) };
+                let v = if is_raw { Some(body.replace("\r\n", "\n")) } else { unescape(body, prefix) };
                 let Some(v) = v else { return bad("Invalid escape sequence in string") };
                 if bytes {
                     node!(self, LitByteStr, t.start, { value: v, raw: raw })
@@ -2337,8 +2356,19 @@ impl<'a> Rs<'a> {
     }
 }
 
-/// Decodes escapes; `None` if one is invalid. Byte escapes map to U+0000..U+00FF.
-fn unescape(s: &str, bytes: bool) -> Option<String> {
+/// Whether the escapes of a string or character are valid, for macro arguments, which are not decoded.
+fn valid_escapes(text: &str) -> bool {
+    if !text.contains('\\') {
+        return true;
+    }
+    let Some(open) = text.find(['"', '\'']) else { return true };
+    let close = text.rfind(['"', '\'']).unwrap_or(open);
+    let prefix = &text[..open];
+    prefix.contains('r') || close == open || unescape(&text[open + 1..close], prefix).is_some()
+}
+
+/// Decodes the escapes after a literal's prefix; `None` if one is invalid. Byte escapes map to U+0000..U+00FF.
+fn unescape(s: &str, prefix: &str) -> Option<String> {
     if !s.contains(['\\', '\r']) {
         return Some(s.to_owned());
     }
@@ -2360,12 +2390,12 @@ fn unescape(s: &str, bytes: bool) -> Option<String> {
             c @ ('\\' | '\'' | '"') => out.push(c),
             'x' => {
                 let v = it.next()?.to_digit(16)? * 16 + it.next()?.to_digit(16)?;
-                if v > 0x7f && !bytes {
+                if v > 0x7f && prefix.is_empty() {
                     return None;
                 }
                 out.push(char::from_u32(v)?);
             }
-            'u' => {
+            'u' if prefix != "b" => {
                 it.next_if_eq(&'{')?;
                 let mut v = 0u32;
                 loop {

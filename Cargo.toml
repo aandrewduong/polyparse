@@ -4,6 +4,11 @@ version = "0.1.0"
 edition = "2021"
 description = "Hand-written, dependency-free parsers for JavaScript, TypeScript, Python, Java, Rust, Ruby and Go"
 license = "MIT"
+repository = "https://github.com/aandrewduong/polyparse"
+keywords = ["parser", "ast", "javascript", "typescript", "python"]
+categories = ["parser-implementations", "development-tools"]
+rust-version = "1.82"
+include = ["/src", "/examples/functions.rs", "/README.md", "/LICENSE"]
 
 [profile.release]
 lto = true

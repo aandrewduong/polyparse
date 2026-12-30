@@ -75,43 +75,107 @@ pub(crate) enum Raw {
     List(u32, u32),
 }
 
-/// A property in 12 bytes. Trees hold millions, so `(Field, Raw)` would be costly.
-#[derive(Clone, Copy)]
-struct Prop {
-    field: Field,
-    tag: Tag,
-    a: u32,
-    b: u32,
+/// Properties are packed into 32-bit words, as trees hold millions. The first has the field in its low bits, then one of
+/// these tags, then a small number. Values that do not fit in that number take one or two more words.
+mod tag {
+    /// The small number is one of the constants below.
+    pub const UNIT: u32 = 0;
+    /// A small whole number.
+    pub const INT: u32 = 1;
+    pub const STATIC: u32 = 2;
+    /// Text near both ends of its node: the distance from each.
+    pub const NEAR: u32 = 3;
+    /// How many nodes earlier the child is.
+    pub const CHILD: u32 = 4;
+    // One more word. For ranges it is the start, and the small number is the length.
+    pub const NODE: u32 = 5;
+    pub const TEXT: u32 = 6;
+    pub const OWNED: u32 = 7;
+    pub const LIST: u32 = 8;
+    // Two more words.
+    pub const NUM: u32 = 9;
+    pub const LONG_TEXT: u32 = 10;
+    pub const LONG_OWNED: u32 = 11;
+    pub const LONG_LIST: u32 = 12;
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Tag {
-    Skip,
-    Null,
-    Bool,
-    Num,
-    Static,
-    Text,
-    Owned,
-    Node,
-    List,
+const SKIP: u32 = 0;
+const NULL: u32 = 1;
+const FALSE: u32 = 2;
+const TRUE: u32 = 3;
+const NO_TEXT: u32 = 4;
+const NO_ITEMS: u32 = 5;
+
+const FIELD_BITS: u32 = 10;
+const TAG_BITS: u32 = 4;
+const SMALL_BITS: u32 = 32 - FIELD_BITS - TAG_BITS;
+/// Small numbers are below this.
+const SMALL: u32 = 1 << SMALL_BITS;
+/// Bits for each distance of `tag::NEAR`.
+const NEAR_BITS: u32 = SMALL_BITS / 2;
+
+/// The first word of a property.
+#[derive(Clone, Copy)]
+struct Head(u32);
+
+impl Head {
+    #[inline(always)]
+    fn new(field: Field, tag: u32, small: u32) -> Head {
+        debug_assert!(small < SMALL);
+        Head(u32::from(field.0) | tag << FIELD_BITS | small << (FIELD_BITS + TAG_BITS))
+    }
+    #[inline(always)]
+    fn field(self) -> Field {
+        Field((self.0 & ((1 << FIELD_BITS) - 1)) as u16)
+    }
+    #[inline(always)]
+    fn tag(self) -> u32 {
+        self.0 >> FIELD_BITS & ((1 << TAG_BITS) - 1)
+    }
+    #[inline(always)]
+    fn small(self) -> u32 {
+        self.0 >> (FIELD_BITS + TAG_BITS)
+    }
+    /// How many words the property takes, this one included.
+    #[inline(always)]
+    fn words(self) -> usize {
+        match self.tag() {
+            0..tag::NODE => 1,
+            tag::NODE..tag::NUM => 2,
+            _ => 3,
+        }
+    }
+    fn is_skip(self) -> bool {
+        self.tag() == tag::UNIT && self.small() == SKIP
+    }
 }
 
 #[derive(Clone, Copy)]
 struct NodeData {
     kind: Kind,
+    /// Words of properties, from `props` on.
     len: u16,
     props: u32,
     span: Span,
 }
 
-const _: () = assert!(size_of::<Prop>() == 12 && size_of::<NodeData>() == 16);
+const _: () = assert!(FIELDS.len() <= 1 << FIELD_BITS && size_of::<NodeData>() == 16);
+
+/// The memory of a tree, to be used again for the next one.
+#[derive(Default)]
+pub(crate) struct Buffers {
+    nodes: Vec<NodeData>,
+    props: Vec<u32>,
+    lists: Vec<u32>,
+    strings: String,
+}
 
 /// An arena-backed syntax tree borrowing its source text.
 pub struct Ast<'a> {
     source: &'a str,
     nodes: Vec<NodeData>,
-    props: Vec<Prop>,
+    /// See [`tag`].
+    props: Vec<u32>,
     lists: Vec<u32>,
     /// Text that differs from the source, end to end.
     strings: String,
@@ -128,19 +192,31 @@ pub struct Ast<'a> {
 pub(crate) struct AstMark(usize, usize, usize, usize);
 
 impl<'a> Ast<'a> {
-    pub(crate) fn new(source: &'a str) -> Self {
+    pub(crate) fn new(source: &'a str, buffers: Buffers) -> Self {
         let n = source.len();
+        let Buffers { mut nodes, mut props, mut lists, mut strings } = buffers;
+        nodes.clear();
+        nodes.reserve(n / 8);
+        props.clear();
+        props.reserve(n / 4);
+        lists.clear();
+        lists.reserve(n / 16);
+        strings.clear();
         Ast {
             source,
-            nodes: Vec::with_capacity(n / 8),
-            props: Vec::with_capacity(n / 4),
-            lists: Vec::with_capacity(n / 16),
-            strings: String::new(),
+            nodes,
+            props,
+            lists,
+            strings,
             statics: Vec::new(),
             spare: Vec::new(),
             static_slots: [(0, 0, 0); STATIC_SLOTS],
             root: NodeId(0),
         }
+    }
+
+    pub(crate) fn into_buffers(self) -> Buffers {
+        Buffers { nodes: self.nodes, props: self.props, lists: self.lists, strings: self.strings }
     }
 
     /// An empty list, reusing the memory of one that is already in the tree.
@@ -165,69 +241,146 @@ impl<'a> Ast<'a> {
     pub(crate) fn push(&mut self, kind: Kind, start: u32, end: u32, props: &[(Field, Raw)]) -> NodeId {
         debug_assert!(props.iter().all(|p| !matches!(p.0.name(), "type" | "start" | "end")), "reserved JSON key");
         let first = self.props.len();
+        let id = NodeId(self.nodes.len() as u32);
+        let span = Span::new(start, end.max(start));
         for &(field, value) in props {
             if !matches!(value, Raw::Skip) {
-                let p = self.pack(field, value);
-                self.props.push(p);
+                self.pack(id, span, field, value);
             }
         }
-        let id = NodeId(self.nodes.len() as u32);
-        self.nodes.push(NodeData {
-            kind,
-            len: (self.props.len() - first) as u16,
-            props: first as u32,
-            span: Span::new(start, end.max(start)),
-        });
+        self.nodes.push(NodeData { kind, len: (self.props.len() - first) as u16, props: first as u32, span });
         id
     }
 
+    /// Appends a property of the node `id`, which covers `span`.
     #[inline(always)]
-    fn pack(&mut self, field: Field, value: Raw) -> Prop {
-        let (tag, a, b) = match value {
-            Raw::Skip => (Tag::Skip, 0, 0),
-            Raw::Null => (Tag::Null, 0, 0),
-            Raw::Bool(v) => (Tag::Bool, u32::from(v), 0),
-            Raw::Num(v) => (Tag::Num, v.to_bits() as u32, (v.to_bits() >> 32) as u32),
-            Raw::Static(v) => {
-                // The same few literals come up again and again: remember them by address.
-                let slot = (v.as_ptr() as usize ^ v.len()) % STATIC_SLOTS;
-                let (address, len, i) = self.static_slots[slot];
-                if address == v.as_ptr() as usize && len == v.len() {
-                    return Prop { field, tag: Tag::Static, a: i, b: 0 };
+    fn pack(&mut self, id: NodeId, span: Span, field: Field, value: Raw) {
+        let one = |tag, small| Head::new(field, tag, small).0;
+        match value {
+            Raw::Skip => self.props.push(one(tag::UNIT, SKIP)),
+            Raw::Null => self.props.push(one(tag::UNIT, NULL)),
+            Raw::Bool(v) => self.props.push(one(tag::UNIT, if v { TRUE } else { FALSE })),
+            Raw::Num(v) => {
+                let (small, bits) = (v as u32, v.to_bits());
+                // Comparing bits keeps `-0.0`.
+                if small < SMALL && f64::from(small).to_bits() == bits {
+                    self.props.push(one(tag::INT, small));
+                } else {
+                    self.props.extend_from_slice(&[one(tag::NUM, 0), bits as u32, (bits >> 32) as u32]);
                 }
-                let i = self.statics.iter().position(|s| *s == v).unwrap_or_else(|| {
-                    self.statics.push(v);
-                    self.statics.len() - 1
-                }) as u32;
-                self.static_slots[slot] = (v.as_ptr() as usize, v.len(), i);
-                (Tag::Static, i, 0)
             }
-            Raw::Text(v) => (Tag::Text, v.start, v.end),
-            Raw::Owned(a, b) => (Tag::Owned, a, b),
-            Raw::Node(v) => (Tag::Node, v.0, 0),
-            Raw::List(a, b) => (Tag::List, a, b),
-        };
-        Prop { field, tag, a, b }
-    }
-
-    #[inline]
-    fn unpack(&self, p: Prop) -> Raw {
-        match p.tag {
-            Tag::Skip => Raw::Skip,
-            Tag::Null => Raw::Null,
-            Tag::Bool => Raw::Bool(p.a != 0),
-            Tag::Num => Raw::Num(f64::from_bits(u64::from(p.a) | u64::from(p.b) << 32)),
-            Tag::Static => Raw::Static(self.statics[p.a as usize]),
-            Tag::Text => Raw::Text(Span::new(p.a, p.b)),
-            Tag::Owned => Raw::Owned(p.a, p.b),
-            Tag::Node => Raw::Node(NodeId(p.a)),
-            Tag::List => Raw::List(p.a, p.b),
+            Raw::Static(v) => {
+                let i = self.intern(v);
+                self.props.push(one(tag::STATIC, i));
+            }
+            Raw::Text(v) => {
+                // Out of range if negative.
+                let (before, after) = (v.start.wrapping_sub(span.start), span.end.wrapping_sub(v.end));
+                if before < 1 << NEAR_BITS && after < 1 << NEAR_BITS {
+                    self.props.push(one(tag::NEAR, before << NEAR_BITS | after));
+                } else {
+                    self.range(field, [tag::TEXT, tag::LONG_TEXT], v.start, v.end.wrapping_sub(v.start), v.end);
+                }
+            }
+            Raw::Owned(a, b) if a == b => self.props.push(one(tag::UNIT, NO_TEXT)),
+            Raw::Owned(a, b) => self.range(field, [tag::OWNED, tag::LONG_OWNED], a, b - a, b),
+            Raw::Node(v) => {
+                let back = id.0.wrapping_sub(v.0);
+                if back < SMALL {
+                    self.props.push(one(tag::CHILD, back));
+                } else {
+                    self.props.extend_from_slice(&[one(tag::NODE, 0), v.0]);
+                }
+            }
+            Raw::List(_, 0) => self.props.push(one(tag::UNIT, NO_ITEMS)),
+            Raw::List(a, n) => self.range(field, [tag::LIST, tag::LONG_LIST], a, n, n),
         }
     }
 
-    fn props(&self, id: NodeId) -> &[Prop] {
+    /// Appends a range with the first tag if its length is small. The second tag is followed by `long` in full.
+    #[inline(always)]
+    fn range(&mut self, field: Field, tags: [u32; 2], start: u32, len: u32, long: u32) {
+        if len < SMALL {
+            self.props.extend_from_slice(&[Head::new(field, tags[0], len).0, start]);
+        } else {
+            self.props.extend_from_slice(&[Head::new(field, tags[1], 0).0, start, long]);
+        }
+    }
+
+    /// The index of a fixed string in `statics`.
+    #[inline(always)]
+    fn intern(&mut self, v: &'static str) -> u32 {
+        // The same few literals come up again and again: remember them by address.
+        let slot = (v.as_ptr() as usize ^ v.len()) % STATIC_SLOTS;
+        let (address, len, i) = self.static_slots[slot];
+        if address == v.as_ptr() as usize && len == v.len() {
+            return i;
+        }
+        let i = self.statics.iter().position(|s| *s == v).unwrap_or_else(|| {
+            self.statics.push(v);
+            self.statics.len() - 1
+        }) as u32;
+        self.static_slots[slot] = (v.as_ptr() as usize, v.len(), i);
+        i
+    }
+
+    /// Reads the property of node `id` that starts at word `at`.
+    #[inline]
+    fn unpack(&self, id: NodeId, at: usize) -> Raw {
+        let head = Head(self.props[at]);
+        let (small, word) = (head.small(), |i: usize| self.props[at + i]);
+        match head.tag() {
+            tag::UNIT => match small {
+                SKIP => Raw::Skip,
+                NULL => Raw::Null,
+                NO_TEXT => Raw::Owned(0, 0),
+                NO_ITEMS => Raw::List(0, 0),
+                v => Raw::Bool(v == TRUE),
+            },
+            tag::INT => Raw::Num(f64::from(small)),
+            tag::STATIC => Raw::Static(self.statics[small as usize]),
+            tag::NEAR => {
+                let span = self.span(id);
+                Raw::Text(Span::new(span.start + (small >> NEAR_BITS), span.end - (small & ((1 << NEAR_BITS) - 1))))
+            }
+            tag::CHILD => Raw::Node(NodeId(id.0 - small)),
+            tag::NODE => Raw::Node(NodeId(word(1))),
+            tag::TEXT => Raw::Text(Span::new(word(1), word(1) + small)),
+            tag::OWNED => Raw::Owned(word(1), word(1) + small),
+            tag::LIST => Raw::List(word(1), small),
+            tag::NUM => Raw::Num(f64::from_bits(u64::from(word(1)) | u64::from(word(2)) << 32)),
+            tag::LONG_TEXT => Raw::Text(Span::new(word(1), word(2))),
+            tag::LONG_OWNED => Raw::Owned(word(1), word(2)),
+            _ => Raw::List(word(1), word(2)),
+        }
+    }
+
+    /// Where each property of a node starts, with its first word.
+    #[inline]
+    fn heads(&self, id: NodeId) -> impl Iterator<Item = (usize, Head)> + '_ {
         let n = self.nodes[id.0 as usize];
-        &self.props[n.props as usize..n.props as usize + n.len as usize]
+        let (mut at, end) = (n.props as usize, n.props as usize + n.len as usize);
+        std::iter::from_fn(move || {
+            (at < end).then(|| {
+                let head = Head(self.props[at]);
+                at += head.words();
+                (at - head.words(), head)
+            })
+        })
+    }
+
+    /// Writes the properties of a node again, at the end, for a new span and with `change` applied to each.
+    fn rewrite(&mut self, id: NodeId, span: Span, change: impl Fn(Field, Raw) -> Raw) {
+        let n = self.nodes[id.0 as usize];
+        let (mut at, end, first) = (n.props as usize, n.props as usize + n.len as usize, self.props.len());
+        while at < end {
+            let head = Head(self.props[at]);
+            let value = change(head.field(), self.unpack(id, at));
+            self.pack(id, span, head.field(), value);
+            at += head.words();
+        }
+        let d = &mut self.nodes[id.0 as usize];
+        (d.props, d.len, d.span) = (first as u32, (self.props.len() - first) as u16, span);
     }
 
     pub(crate) fn mark(&self) -> AstMark {
@@ -254,10 +407,15 @@ impl<'a> Ast<'a> {
         self.nodes[id.0 as usize].span
     }
     pub(crate) fn set_span(&mut self, id: NodeId, s: Span) {
-        self.nodes[id.0 as usize].span = s;
+        let near = self.heads(id).any(|(_, head)| head.tag() == tag::NEAR);
+        if near && self.span(id) != s {
+            self.rewrite(id, s, |_, v| v);
+        } else {
+            self.nodes[id.0 as usize].span = s;
+        }
     }
     pub(crate) fn raw(&self, id: NodeId, field: Field) -> Option<Raw> {
-        self.props(id).iter().find(|p| p.field == field).map(|p| self.unpack(*p))
+        self.heads(id).find(|(_, head)| head.field() == field).map(|(at, _)| self.unpack(id, at))
     }
     pub(crate) fn raw_node(&self, id: NodeId, field: Field) -> Option<NodeId> {
         match self.raw(id, field) {
@@ -271,24 +429,32 @@ impl<'a> Ast<'a> {
             _ => Vec::new(),
         }
     }
+    /// Replaces a property, if the node has it.
     pub(crate) fn set(&mut self, id: NodeId, field: Field, v: Raw) {
-        let n = self.nodes[id.0 as usize];
-        for i in n.props as usize..n.props as usize + n.len as usize {
-            if self.props[i].field == field {
-                self.props[i] = self.pack(field, v);
-            }
+        let Some((at, head)) = self.heads(id).find(|(_, head)| head.field() == field) else { return };
+        let (span, end) = (self.span(id), self.props.len());
+        self.pack(id, span, field, v);
+        if self.props.len() - end == head.words() {
+            self.props.copy_within(end.., at);
+            self.props.truncate(end);
+        } else {
+            self.props.truncate(end);
+            self.rewrite(id, span, |f, old| if f == field { v } else { old });
         }
     }
     /// Appends a property to a node, relocating its property block.
     pub(crate) fn add(&mut self, id: NodeId, field: Field, v: Raw) {
         let n = self.nodes[id.0 as usize];
-        let first = self.props.len();
-        self.props.extend_from_within(n.props as usize..n.props as usize + n.len as usize);
-        let p = self.pack(field, v);
-        self.props.push(p);
+        let mut first = n.props as usize;
+        // Nothing to move if the node's properties are the last ones.
+        if first + n.len as usize != self.props.len() {
+            self.props.extend_from_within(first..first + n.len as usize);
+            first = self.props.len() - n.len as usize;
+        }
+        self.pack(id, n.span, field, v);
         let d = &mut self.nodes[id.0 as usize];
         d.props = first as u32;
-        d.len = n.len + 1;
+        d.len = (self.props.len() - first) as u16;
     }
 
     /// The source text this tree was parsed from.
@@ -416,13 +582,15 @@ impl<'t, 'a> Node<'t, 'a> {
         &self.ast.source[s.start as usize..s.end as usize]
     }
     /// All properties in declaration order.
-    pub fn fields(&self) -> impl DoubleEndedIterator<Item = (&'static str, Value<'t, 'a>)> {
+    pub fn fields(&self) -> impl Iterator<Item = (&'static str, Value<'t, 'a>)> {
         let ast = self.ast;
-        ast.props(self.id).iter().filter(|p| p.tag != Tag::Skip).map(move |p| (p.field.name(), ast.view(ast.unpack(*p))))
+        let id = self.id;
+        let shown = ast.heads(id).filter(|(_, head)| !head.is_skip());
+        shown.map(move |(at, head)| (head.field().name(), ast.view(ast.unpack(id, at))))
     }
     pub fn get(&self, field: &str) -> Option<Value<'t, 'a>> {
-        let p = self.ast.props(self.id).iter().find(|p| p.field.name() == field && p.tag != Tag::Skip)?;
-        Some(self.ast.view(self.ast.unpack(*p)))
+        let (at, _) = self.ast.heads(self.id).find(|(_, head)| head.field().name() == field && !head.is_skip())?;
+        Some(self.ast.view(self.ast.unpack(self.id, at)))
     }
     /// The child node stored under `field`.
     pub fn child(&self, field: &str) -> Option<Node<'t, 'a>> {

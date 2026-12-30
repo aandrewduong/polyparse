@@ -1,6 +1,6 @@
 //! Command-line front end. `polyparse --help` lists the options.
 
-use polyparse::{JsonOptions, Language, ParserReturn, Source, SourceType};
+use polyparse::{JsonOptions, Language, Parser, ParserReturn, Source, SourceType};
 use std::collections::BTreeMap;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -77,12 +77,13 @@ fn read(path: &Path) -> Result<String, String> {
     data.map_err(|e| e.to_string()).and_then(|d| String::from_utf8(d).map_err(|_| "not UTF-8".into()))
 }
 
-fn parse(text: &str, ty: SourceType, script: bool) -> ParserReturn<'_> {
-    let ret = Source::from_str(text, if script { ty.with_module(false) } else { ty }).parse();
+fn parse<'a>(parser: &mut Parser, text: &'a str, ty: SourceType, script: bool) -> ParserReturn<'a> {
+    let ret = parser.parse(Source::from_str(text, if script { ty.with_module(false) } else { ty }));
     // CommonJS files share the `.js` extension with modules.
     let retry = ty.language() == Language::JavaScript && !script && !ret.diagnostics.is_empty() && !ret.module_record.has_module_syntax;
     if retry {
-        Source::from_str(text, ty.with_module(false)).parse()
+        parser.recycle(ret);
+        parser.parse(Source::from_str(text, ty.with_module(false)))
     } else {
         ret
     }
@@ -114,12 +115,15 @@ fn check(files: &[(PathBuf, SourceType)], script: bool, quiet: bool, threads: us
         for _ in 0..threads {
             let (send, next) = (send.clone(), &next);
             scope.spawn(move || {
+                let mut parser = Parser::new();
                 while let Some((i, (path, ty))) = Some(next.fetch_add(1, Ordering::Relaxed)).and_then(|i| Some((i, files.get(i)?))) {
                     let checked = match read(path) {
                         Ok(text) => {
-                            let ret = parse(&text, *ty, script);
+                            let ret = parse(&mut parser, &text, *ty, script);
                             let messages = if quiet { String::new() } else { report(&ret, path, &text) };
-                            Checked { messages, bytes: Some(text.len()), bad: !ret.diagnostics.is_empty() }
+                            let bad = !ret.diagnostics.is_empty();
+                            parser.recycle(ret);
+                            Checked { messages, bytes: Some(text.len()), bad }
                         }
                         Err(e) => Checked { messages: format!("{}: skipped, {e}\n", shown(path)), bytes: None, bad: false },
                     };
@@ -211,7 +215,7 @@ fn run() -> Result<bool, String> {
     }
 
     let text = read(path).map_err(|e| format!("{}: {e}", shown(path)))?;
-    let ret = parse(&text, *ty, script);
+    let ret = parse(&mut Parser::new(), &text, *ty, script);
     if !quiet {
         eprint!("{}", report(&ret, path, &text));
     }

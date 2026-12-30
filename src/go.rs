@@ -11,8 +11,8 @@ struct Go<'a> {
     level: i32,
 }
 
-pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
-    let mut p = Go { c: Core::new(src, stack), level: 0 };
+pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
+    let mut p = Go { c: Core::new(src, stack, buffers), level: 0 };
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }

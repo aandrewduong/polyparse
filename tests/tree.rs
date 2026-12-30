@@ -113,3 +113,22 @@ fn file_names() {
     assert_eq!(lang("x.pyi"), Some(Language::Python));
     assert_eq!(lang("README.md"), None);
 }
+
+/// Values too large for the short form in which trees store them.
+#[test]
+fn large_values() {
+    let long = "x".repeat(300_000);
+    let src = format!("{long}('{long}', 262143, 262144, 1.5, '\\n{long}', [{}])", "1,".repeat(300_000));
+    let ret = Source::from_str(&src, SourceType::new(Language::JavaScript)).parse();
+    assert!(ret.diagnostics.is_empty());
+    let call = ret.program.root().list("body").next().unwrap().child("expression").unwrap();
+    assert_eq!(call.child("callee").unwrap().str("name"), Some(&long[..]));
+    let args: Vec<_> = call.list("arguments").collect();
+    assert_eq!(args[0].str("value"), Some(&long[..]));
+    for (arg, expected) in args[1..4].iter().zip([262143.0, 262144.0, 1.5]) {
+        assert!(matches!(arg.get("value"), Some(Value::Number(n)) if n == expected));
+    }
+    assert_eq!(args[4].str("value"), Some(&format!("\n{long}")[..]));
+    assert_eq!(args[5].list("elements").count(), 300_000);
+    assert!(args[5].list("elements").all(|n| n.text() == "1"));
+}

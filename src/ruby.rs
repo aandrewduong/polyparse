@@ -61,9 +61,9 @@ enum Guess {
     Label,
 }
 
-pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
+pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
     let mut p = Rb {
-        c: Core::new(src, stack),
+        c: Core::new(src, stack, buffers),
         scopes: vec![(Vec::new(), false)],
         heredoc_end: 0,
         no_do: false,

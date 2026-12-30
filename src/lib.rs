@@ -134,24 +134,28 @@ impl<'a> Source<'a> {
         Source { text, ty }
     }
 
-    /// Parses the source.
+    /// Parses the source. To parse many, a [`Parser`] is faster.
     pub fn parse(self) -> ParserReturn<'a> {
+        self.parse_with(ast::Buffers::default())
+    }
+
+    fn parse_with(self, buffers: ast::Buffers) -> ParserReturn<'a> {
         if self.text.len() >= u32::MAX as usize {
             let message = "Source is larger than 4 GiB".into();
-            let mut c = common::Core::new("", 0);
+            let mut c = common::Core::new("", 0, buffers);
             let root = c.ast.push(Kind::Error, 0, 0, &[]);
             c.ast.set_root(root);
             c.diags.push(Diagnostic { message, span: Span::default() });
             c.gave_up = true;
             return self.finish(c);
         }
-        let mut c = self.run(INLINE_STACK);
+        let mut c = self.run(INLINE_STACK, buffers);
         if c.too_deep {
             // Rare: retry deeply nested code on a thread with a large stack.
             c = std::thread::scope(|s| {
                 std::thread::Builder::new()
                     .stack_size(DEEP_STACK as usize)
-                    .spawn_scoped(s, || self.run(DEEP_STACK - (16 << 20)))
+                    .spawn_scoped(s, || self.run(DEEP_STACK - (16 << 20), ast::Buffers::default()))
                     .ok()
                     .and_then(|h| h.join().ok())
             })
@@ -160,14 +164,14 @@ impl<'a> Source<'a> {
         self.finish(c)
     }
 
-    fn run(self, stack: u32) -> common::Core<'a> {
+    fn run(self, stack: u32, buffers: ast::Buffers) -> common::Core<'a> {
         match self.ty.language {
-            Language::JavaScript | Language::TypeScript => js::parse(self.text, stack, self.ty.js),
-            Language::Python => python::parse(self.text, stack),
-            Language::Java => java::parse(self.text, stack),
-            Language::Rust => rust::parse(self.text, stack),
-            Language::Ruby => ruby::parse(self.text, stack),
-            Language::Go => go::parse(self.text, stack),
+            Language::JavaScript | Language::TypeScript => js::parse(self.text, stack, buffers, self.ty.js),
+            Language::Python => python::parse(self.text, stack, buffers),
+            Language::Java => java::parse(self.text, stack, buffers),
+            Language::Rust => rust::parse(self.text, stack, buffers),
+            Language::Ruby => ruby::parse(self.text, stack, buffers),
+            Language::Go => go::parse(self.text, stack, buffers),
         }
     }
 
@@ -181,6 +185,40 @@ impl<'a> Source<'a> {
             _ => ModuleRecord::default(),
         };
         ParserReturn { program: c.ast, diagnostics: c.diags, comments: c.comments, module_record, fatal_error: c.gave_up }
+    }
+}
+
+/// Parses many sources, one after another, faster than [`Source::parse`] by reusing memory.
+///
+/// Hand each result back once done with it. The parser then keeps its memory, which is as much as the largest source
+/// needed, until it is dropped. Use one parser per thread.
+///
+/// ```
+/// use polyparse::{Language, Parser, Source, SourceType};
+///
+/// let mut parser = Parser::new();
+/// for text in ["a = 1", "b = 2"] {
+///     let ret = parser.parse(Source::from_str(text, SourceType::new(Language::Python)));
+///     assert!(ret.diagnostics.is_empty());
+///     parser.recycle(ret);
+/// }
+/// ```
+#[derive(Default)]
+pub struct Parser {
+    buffers: ast::Buffers,
+}
+
+impl Parser {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Parses a source, using the memory of the last recycled result.
+    pub fn parse<'a>(&mut self, source: Source<'a>) -> ParserReturn<'a> {
+        source.parse_with(std::mem::take(&mut self.buffers))
+    }
+    /// Takes back the memory of a result.
+    pub fn recycle(&mut self, ret: ParserReturn<'_>) {
+        self.buffers = ret.program.into_buffers();
     }
 }
 

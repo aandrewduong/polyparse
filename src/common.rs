@@ -1,6 +1,6 @@
 //! Plumbing shared by the hand-written parsers.
 
-use crate::ast::{Ast, AstMark, Span};
+use crate::ast::{Ast, AstMark, Buffers, Span};
 use std::borrow::Cow;
 
 /// A syntax error.
@@ -111,10 +111,10 @@ fn stack_address() -> usize {
 pub(crate) const MAX_DIAGNOSTICS: usize = 100;
 
 impl<'a> Core<'a> {
-    pub fn new(src: &'a str, stack: u32) -> Self {
+    pub fn new(src: &'a str, stack: u32, buffers: Buffers) -> Self {
         Core {
             src,
-            ast: Ast::new(src),
+            ast: Ast::new(src, buffers),
             pos: 0,
             tok: Token { kind: Tk::Eof, start: 0, end: 0, nl: false, keyword: false },
             prev_end: 0,
