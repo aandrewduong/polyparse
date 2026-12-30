@@ -1,5 +1,5 @@
 [package]
-name = "polyparse"
+name = "polyparse-ast"
 version = "0.1.0"
 edition = "2021"
 description = "Hand-written, dependency-free parsers for JavaScript, TypeScript, Python, Java, Rust, Ruby and Go"
@@ -9,6 +9,14 @@ keywords = ["parser", "ast", "javascript", "typescript", "python"]
 categories = ["parser-implementations", "development-tools"]
 rust-version = "1.82"
 include = ["/src", "/examples/functions.rs", "/README.md", "/LICENSE"]
+
+# The name "polyparse" on crates.io belongs to an unrelated crate.
+[lib]
+name = "polyparse"
+
+[[bin]]
+name = "polyparse"
+path = "src/main.rs"
 
 [profile.release]
 lto = true

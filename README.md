@@ -1,12 +1,19 @@
 # `polyparse`
 
+[![CI](https://github.com/aandrewduong/polyparse/actions/workflows/ci.yml/badge.svg)](https://github.com/aandrewduong/polyparse/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/polyparse-ast)](https://crates.io/crates/polyparse-ast)
+[![docs.rs](https://img.shields.io/docsrs/polyparse-ast)](https://docs.rs/polyparse-ast)
+
 Fast, hand-written parsers for **JavaScript, TypeScript, Python, Java, Rust, Ruby and Go** behind one Rust API,
 modelled on [oxc's parser](https://oxc.rs/docs/guide/usage/parser). No dependencies.
 
 ## Get started
 
+The crate is called `polyparse-ast`, and the library and command are called `polyparse`. The crate named `polyparse` is
+unrelated.
+
 ```sh
-cargo add polyparse
+cargo add polyparse-ast
 ```
 
 ```rust
@@ -40,7 +47,7 @@ for (path, text) in [("a.py", "x = 1"), ("b.go", "package b")] {
 Or use it from the command line:
 
 ```sh
-cargo install polyparse
+cargo install polyparse-ast
 polyparse file.py        # print the tree as JSON
 polyparse --check src    # check a folder for syntax errors, using every processor
 ```
