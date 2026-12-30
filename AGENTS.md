@@ -113,6 +113,6 @@ This compares speed, CPU time and peak memory with each native parser, and speed
 about two minutes, or four on Windows, where it needs PowerShell 7 and the native `tsc.exe`. Run nothing else meanwhile,
 and repeat it before trusting a difference below 3%.
 
-`benchmark.png` and the figures in `README.md` come from this, on a Ryzen 9 5900X, except where they say M2 Pro. To
+`benchmark.png` and the figures in `README.md` come from this, on a Ryzen 9 5900X. To
 draw the chart again, pass `--json` and see `tools/benchmark/chart.js`. Do not change the figures without measuring
 again, and keep the notes on what each native parser's figure includes.
