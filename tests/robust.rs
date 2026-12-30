@@ -33,6 +33,30 @@ fn samples_are_valid() {
     }
 }
 
+/// Memory left over from another source, valid or not, must not show.
+#[test]
+fn reused_memory_changes_nothing() {
+    // Too deep, which parses twice.
+    let deep = "(".repeat(5000);
+    let mut parser = Parser::new();
+    let mut check = |l, src| {
+        let ret = parser.parse(Source::from_str(src, SourceType::new(l)));
+        let fresh = Source::from_str(src, SourceType::new(l)).parse();
+        assert_eq!(ret.program.to_json(JsonOptions::default()), fresh.program.to_json(JsonOptions::default()));
+        assert_eq!(ret.diagnostics, fresh.diagnostics);
+        assert_eq!(ret.comments, fresh.comments);
+        assert_eq!(ret.module_record, fresh.module_record);
+        parser.recycle(ret);
+    };
+    for (_, src) in SAMPLES {
+        for (l, _) in SAMPLES {
+            check(l, src);
+        }
+    }
+    check(Language::Python, &deep);
+    check(Language::Python, "a = 1");
+}
+
 #[test]
 fn truncated_everywhere() {
     for (l, src) in SAMPLES {

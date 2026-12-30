@@ -6,7 +6,7 @@ modelled on [oxc's parser](https://oxc.rs/docs/guide/usage/parser). No dependenc
 ## Get started
 
 ```sh
-cargo add --git https://github.com/aandrewduong/polyparse
+cargo add polyparse
 ```
 
 ```rust
@@ -23,19 +23,34 @@ let arrows = ret.program.root().descendants().filter(|n| n.kind() == Kind::Arrow
 assert_eq!(arrows.count(), 1);
 ```
 
-Or try it from the command line, in a clone of this repository:
+To parse many files, keep a `Parser` and hand each result back to it. Reusing the memory makes parsing faster, most of all
+for JavaScript and TypeScript:
+
+```rust
+use polyparse::{Parser, Source, SourceType};
+
+let mut parser = Parser::new();
+for (path, text) in [("a.py", "x = 1"), ("b.go", "package b")] {
+    let ret = parser.parse(Source::from_str(text, SourceType::from_path(path).unwrap()));
+    assert!(ret.diagnostics.is_empty());
+    parser.recycle(ret);
+}
+```
+
+Or use it from the command line:
 
 ```sh
-cargo run --release -- file.py        # print the tree as JSON
-cargo run --release -- --check src    # check a folder for syntax errors, using every processor
+cargo install polyparse
+polyparse file.py        # print the tree as JSON
+polyparse --check src    # check a folder for syntax errors, using every processor
 ```
 
 <img alt="polyparse and each language's native parser: parse time, CPU time and peak memory" src="benchmark.png">
 
 ## Benchmarks
 
-Each native parser ran alone on the same files as polyparse, on an Apple M2 Pro. Times are scaled from the measured
-speed to 10 MB of source. Parse time is the best of several runs. When reading the chart:
+Each native parser ran alone on the same files as polyparse, on an AMD Ryzen 9 5900X with Windows 11. Times are
+scaled from the measured speed to 10 MB of source. Parse time is the best of several runs. When reading the chart:
 
 - polyparse parses each file on one thread, as the library does. Only the command-line tool works on several files at
   once.
@@ -47,8 +62,8 @@ speed to 10 MB of source. Parse time is the best of several runs. When reading t
 - TypeScript is measured on `lib.dom.d.ts` repeated, which is mostly comments, and the other languages on their own
   standard library.
 
-On 936 ordinary `.ts` files, polyparse is 2.2× faster than tsc on one thread, and tsc with all its threads is 1.3× faster
-than single-threaded polyparse.
+On 936 ordinary `.ts` files, measured with an earlier build on an Apple M2 Pro, polyparse is 2.2× faster than tsc on
+one thread, and tsc with all its threads is 1.3× faster than single-threaded polyparse.
 
 To run it yourself, see [AGENTS.md](AGENTS.md#benchmark).
 
@@ -99,7 +114,8 @@ Eclipse JDT for Java and Prism for Ruby. To see them for some code, print its tr
 - `.js` files are parsed as modules, which are always in strict mode. Use `with_module(false)` for older scripts. The
   command-line tool tries both.
 - Some unlikely combinations of Ruby calls without parentheses are accepted, although Ruby rejects them.
-- A few invalid Rust literals and pre-2018 parameters are accepted, such as `fn f(&mutself)`.
+- A few invalid Rust literals are accepted. So are parameters without a name in traits, such as `fn f(&mutself);`, which
+  only the 2015 edition allows.
 - Fields are looked up by name at run time. Unlike oxc there is no struct per node type, so the compiler does not catch
   a misspelt field.
 - Rust macro arguments are kept as text.

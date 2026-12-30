@@ -20,8 +20,8 @@ enum Body {
     Record,
 }
 
-pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
-    let mut p = Java { c: Core::new(src, stack), no_lambda: false, body: Body::Class };
+pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
+    let mut p = Java { c: Core::new(src, stack, buffers), no_lambda: false, body: Body::Class };
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }

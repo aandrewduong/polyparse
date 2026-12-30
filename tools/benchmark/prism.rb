@@ -3,7 +3,7 @@ require 'json'
 require 'prism'
 
 folder, seconds = ARGV
-sources, rejected = Dir[File.join(folder, '*')].map { |f| File.read(f, encoding: 'UTF-8') }.partition { |s| Prism.parse_success?(s) }
+sources, rejected = Dir.children(folder).map { |f| File.read(File.join(folder, f), encoding: 'UTF-8') }.partition { |s| Prism.parse_success?(s) }
 now = -> { Process.clock_gettime(Process::CLOCK_MONOTONIC) }
 best, passes = Float::INFINITY, 0
 finish = now.call + seconds.to_f

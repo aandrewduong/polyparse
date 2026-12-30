@@ -14,8 +14,8 @@ struct Py<'a> {
     pending_dedents: u32,
 }
 
-pub(crate) fn parse(src: &str, stack: u32) -> Core<'_> {
-    let mut p = Py { c: Core::new(src, stack), indents: vec![0], parens: 0, line_start: true, pending_dedents: 0 };
+pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
+    let mut p = Py { c: Core::new(src, stack, buffers), indents: vec![0], parens: 0, line_start: true, pending_dedents: 0 };
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }

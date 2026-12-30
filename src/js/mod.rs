@@ -44,9 +44,9 @@ pub(crate) struct Js<'a> {
     cover: Vec<(u32, &'static str)>,
 }
 
-pub(crate) fn parse<'a>(src: &'a str, stack: u32, o: JsOptions) -> Core<'a> {
+pub(crate) fn parse<'a>(src: &'a str, stack: u32, buffers: crate::ast::Buffers, o: JsOptions) -> Core<'a> {
     let mut p = Js {
-        c: Core::new(src, stack),
+        c: Core::new(src, stack, buffers),
         ts: o.typescript,
         jsx: o.jsx,
         module: o.module,
