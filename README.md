@@ -81,7 +81,7 @@ The `tools/compare_*` scripts check polyparse against each language's reference 
 
 | Language | Accepts | Compared with | Files with the same result |
 | --- | --- | --- | --- |
-| JavaScript, JSX | ES2025 | acorn | 1,400 of 1,400 |
+| JavaScript, JSX | ES2025, `using`, `import defer` and `import source` | acorn | 1,400 of 1,400 |
 | TypeScript, TSX | 7.1 | TypeScript 7.1 | 1,565 of 1,565, mostly `.d.ts` |
 | Python | 3.15 | CPython 3.15 | 1,038 of 1,038 |
 | Java | 27 | javac 27 | 1,268 of 1,268 |

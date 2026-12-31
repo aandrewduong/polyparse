@@ -16,7 +16,7 @@ pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }
-    p.c.tok = p.lex();
+    p.advance();
     p.file();
     p.c
 }
@@ -28,44 +28,41 @@ const PUNCT: [Op; 25] = operators([
 
 const ASSIGN: &[&str] = &["=", ":=", "+=", "-=", "*=", "/=", "%=", "&=", "|=", "^=", "<<=", ">>=", "&^="];
 
-fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "break"
-            | "case"
-            | "chan"
-            | "const"
-            | "continue"
-            | "default"
-            | "defer"
-            | "else"
-            | "fallthrough"
-            | "for"
-            | "func"
-            | "go"
-            | "goto"
-            | "if"
-            | "import"
-            | "interface"
-            | "map"
-            | "package"
-            | "range"
-            | "return"
-            | "select"
-            | "struct"
-            | "switch"
-            | "type"
-            | "var"
-    )
-}
+static KEYWORDS: Keywords = Keywords::new(&[
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+]);
 
 fn precedence(t: &str) -> u8 {
-    match t {
-        "||" => 1,
-        "&&" => 2,
-        "==" | "!=" | "<" | "<=" | ">" | ">=" => 3,
-        "+" | "-" | "|" | "^" => 4,
-        "*" | "/" | "%" | "<<" | ">>" | "&" | "&^" => 5,
+    match t.as_bytes() {
+        b"||" => 1,
+        b"&&" => 2,
+        b"==" | b"!=" | b"<" | b"<=" | b">" | b">=" => 3,
+        b"+" | b"-" | b"|" | b"^" => 4,
+        b"*" | b"/" | b"%" | b"<<" | b">>" | b"&" | b"&^" => 5,
         _ => 0,
     }
 }
@@ -83,8 +80,9 @@ impl<'a> Go<'a> {
 
     // ---- lexer ------------------------------------------------------------------------------------
 
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        let keyword = kind == Tk::Word && KEYWORDS.contains(&self.c.src.as_bytes()[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
@@ -99,13 +97,14 @@ impl<'a> Go<'a> {
             Tk::Num | Tk::Str | Tk::Char | Tk::Bad => true,
             Tk::Word => {
                 let t = self.text();
-                !self.c.tok.keyword || matches!(t, "break" | "continue" | "fallthrough" | "return")
+                !self.c.tok.keyword || matches!(t.as_bytes(), b"break" | b"continue" | b"fallthrough" | b"return")
             }
-            Tk::Punct => matches!(self.text(), "++" | "--" | ")" | "]" | "}"),
+            Tk::Punct => matches!(self.bytes(), b"++" | b"--" | b")" | b"]" | b"}"),
             _ => false,
         }
     }
 
+    #[inline(always)]
     fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
@@ -448,9 +447,9 @@ impl<'a> Go<'a> {
     }
 
     fn top_declaration(&mut self) -> R<NodeId> {
-        let d = match self.text() {
-            "func" => self.function()?,
-            "import" | "const" | "var" | "type" => self.gen_decl()?,
+        let d = match self.bytes() {
+            b"func" => self.function()?,
+            b"import" | b"const" | b"var" | b"type" => self.gen_decl()?,
             _ => return self.fail(format!("Expected a declaration but found {}", self.found())),
         };
         self.semi()?;
@@ -478,8 +477,8 @@ impl<'a> Go<'a> {
 
     fn spec(&mut self, word: &str) -> R<NodeId> {
         let s = self.start();
-        match word {
-            "import" => {
+        match word.as_bytes() {
+            b"import" => {
                 let name = if self.at(".") {
                     let t = self.bump();
                     Some(node!(self, Ident, t.start, { name: "." }))
@@ -494,7 +493,7 @@ impl<'a> Go<'a> {
                 let path = self.literal();
                 Ok(node!(self, ImportSpec, s, { name: name, path: path }))
             }
-            "type" => self.type_spec(),
+            b"type" => self.type_spec(),
             _ => {
                 let mut names = vec![self.ident()?];
                 while self.eat(",") {
@@ -626,7 +625,13 @@ impl<'a> Go<'a> {
 
     fn results(&mut self) -> R<Option<NodeId>> {
         if self.at("(") {
-            return self.params().map(Some);
+            let list = self.params()?;
+            if let Some(&f) = self.c.ast.raw_list(list, name!("list")).last() {
+                if self.c.ast.raw_node(f, name!("typ")).is_some_and(|t| self.kind(t) == K::Ellipsis) {
+                    return self.error_at(f, "Results cannot use `...`");
+                }
+            }
+            return Ok(Some(list));
         }
         if !self.type_ahead() {
             return Ok(None);
@@ -773,19 +778,19 @@ impl<'a> Go<'a> {
             let id = self.ident()?;
             return self.qualified(s, id);
         }
-        match self.text() {
-            "*" => {
+        match self.bytes() {
+            b"*" => {
                 self.bump();
                 let x = self.typ()?;
                 Ok(node!(self, StarExpr, s, { x: x }))
             }
-            "(" => {
+            b"(" => {
                 self.bump();
                 let x = self.typ()?;
                 self.expect(")")?;
                 Ok(node!(self, ParenExpr, s, { x: x }))
             }
-            "[" => {
+            b"[" => {
                 self.bump();
                 let len = self.deeper(|p| {
                     if p.at("]") {
@@ -801,7 +806,7 @@ impl<'a> Go<'a> {
                 let elt = self.typ()?;
                 Ok(node!(self, ArrayType, s, { len: len, elt: elt }))
             }
-            "map" => {
+            b"map" => {
                 self.bump();
                 self.expect("[")?;
                 let key = self.typ()?;
@@ -809,19 +814,19 @@ impl<'a> Go<'a> {
                 let value = self.typ()?;
                 Ok(node!(self, MapType, s, { key: key, value: value }))
             }
-            "chan" => {
+            b"chan" => {
                 self.bump();
                 let dir = if self.eat("<-") { "send" } else { "both" };
                 let value = self.typ()?;
                 Ok(node!(self, ChanType, s, { dir: dir, value: value }))
             }
-            "<-" => {
+            b"<-" => {
                 self.bump();
                 self.expect("chan")?;
                 let value = self.typ()?;
                 Ok(node!(self, ChanType, s, { dir: "recv", value: value }))
             }
-            "func" => {
+            b"func" => {
                 self.bump();
                 if self.at("[") {
                     return self.fail("Function types cannot have type parameters");
@@ -830,8 +835,8 @@ impl<'a> Go<'a> {
                 let results = self.results()?;
                 Ok(node!(self, FuncType, s, { params: params, results: results }))
             }
-            "struct" => self.structure(),
-            "interface" => self.interface(),
+            b"struct" => self.structure(),
+            b"interface" => self.interface(),
             _ => self.fail(format!("Expected a type but found {}", self.found())),
         }
     }
@@ -1012,21 +1017,21 @@ impl<'a> Go<'a> {
     fn statement_inner(&mut self) -> R<NodeId> {
         let s = self.start();
         if self.c.tok.keyword {
-            match self.text() {
-                "const" | "type" | "var" => {
+            match self.bytes() {
+                b"const" | b"type" | b"var" => {
                     let d = self.gen_decl()?;
                     return Ok(node!(self, DeclStmt, s, { decl: d }));
                 }
-                "if" => return self.if_statement(),
-                "for" => return self.for_statement(),
-                "switch" => return self.switch_statement(),
-                "select" => return self.select_statement(),
-                "return" => {
+                b"if" => return self.if_statement(),
+                b"for" => return self.for_statement(),
+                b"switch" => return self.switch_statement(),
+                b"select" => return self.select_statement(),
+                b"return" => {
                     self.bump();
                     let v = if self.at_end() || self.at("}") { Vec::new() } else { self.expr_list()? };
                     return Ok(node!(self, ReturnStmt, s, { results: v }));
                 }
-                "break" | "continue" | "goto" | "fallthrough" => {
+                b"break" | b"continue" | b"goto" | b"fallthrough" => {
                     let t = self.bump();
                     let label = if self.is_name() && self.c.slice(t.start, t.end) != "fallthrough" { Some(self.ident()?) } else { None };
                     if label.is_none() && self.c.slice(t.start, t.end) == "goto" {
@@ -1034,7 +1039,7 @@ impl<'a> Go<'a> {
                     }
                     return Ok(node!(self, BranchStmt, s, { tok: Span::new(t.start, t.end), label: label }));
                 }
-                "go" | "defer" => {
+                b"go" | b"defer" => {
                     let go = self.at("go");
                     self.bump();
                     let call = self.expr()?;
@@ -1046,10 +1051,10 @@ impl<'a> Go<'a> {
                 _ => {}
             }
         }
-        match self.text() {
-            "{" => return self.block(),
-            "~" => return self.unexpected(),
-            ";" => {
+        match self.bytes() {
+            b"{" => return self.block(),
+            b"~" => return self.unexpected(),
+            b";" => {
                 self.bump();
                 return Ok(node!(self, EmptyStmt, s, { implicit: false }));
             }
@@ -1123,9 +1128,9 @@ impl<'a> Go<'a> {
             })?;
             let body = p.block()?;
             let alt = if p.eat("else") {
-                Some(match p.text() {
-                    "if" => p.if_statement()?,
-                    "{" => p.block()?,
+                Some(match p.bytes() {
+                    b"if" => p.if_statement()?,
+                    b"{" => p.block()?,
                     _ => return p.fail(format!("Expected `if` or `{{` but found {}", p.found())),
                 })
             } else {
@@ -1278,7 +1283,8 @@ impl<'a> Go<'a> {
                     K::SendStmt | K::ExprStmt => true,
                     K::AssignStmt => {
                         let define = matches!(self.c.ast.raw(c, name!("tok")), Some(Raw::Text(t)) if matches!(self.c.slice(t.start, t.end), "=" | ":="));
-                        define && self.c.ast.raw_list(c, name!("rhs")).len() == 1
+                        let len = |f| self.c.ast.raw_list(c, f).len();
+                        define && len(name!("rhs")) == 1 && len(name!("lhs")) <= 2
                     }
                     _ => false,
                 };
@@ -1340,9 +1346,9 @@ impl<'a> Go<'a> {
             if !p.is(Tk::Punct) {
                 return p.primary();
             }
-            match p.text() {
-                "+" | "-" | "!" | "^" | "&" | "~" => {}
-                "<-" => {
+            match p.bytes() {
+                b"+" | b"-" | b"!" | b"^" | b"&" | b"~" => {}
+                b"<-" => {
                     if p.peek().0 == "chan" {
                         // `<-chan T` is a type, but `<-chan T(x)` receives from a conversion.
                         let m = p.c.mark();
@@ -1353,7 +1359,7 @@ impl<'a> Go<'a> {
                         p.c.reset(m);
                     }
                 }
-                "*" => {
+                b"*" => {
                     p.bump();
                     let x = p.unary()?;
                     return Ok(node!(p, StarExpr, s, { x: x }));
@@ -1389,14 +1395,14 @@ impl<'a> Go<'a> {
         if self.is_name() {
             return self.ident();
         }
-        match self.text() {
-            "(" => {
+        match self.bytes() {
+            b"(" => {
                 self.bump();
                 let x = self.deeper(Self::expr)?;
                 self.expect(")")?;
                 Ok(node!(self, ParenExpr, s, { x: x }))
             }
-            "func" => {
+            b"func" => {
                 let typ = self.typ()?;
                 if !self.at("{") {
                     return Ok(typ);
@@ -1404,7 +1410,7 @@ impl<'a> Go<'a> {
                 let body = self.fresh_block()?;
                 Ok(node!(self, FuncLit, s, { typ: typ, body: body }))
             }
-            "[" | "struct" | "map" | "chan" | "interface" => self.typ(),
+            b"[" | b"struct" | b"map" | b"chan" | b"interface" => self.typ(),
             _ => self.fail(format!("Expected an expression but found {}", self.found())),
         }
     }
@@ -1413,8 +1419,8 @@ impl<'a> Go<'a> {
         let s = self.start();
         let mut x = self.operand()?;
         while self.is(Tk::Punct) {
-            x = match self.text() {
-                "." => {
+            x = match self.bytes() {
+                b"." => {
                     self.bump();
                     if self.eat("(") {
                         let typ = if self.eat("type") { None } else { Some(self.typ()?) };
@@ -1425,8 +1431,8 @@ impl<'a> Go<'a> {
                         node!(self, SelectorExpr, s, { x: x, sel: sel })
                     }
                 }
-                "[" => self.index(s, x)?,
-                "(" => {
+                b"[" => self.index(s, x)?,
+                b"(" => {
                     self.bump();
                     let mut spread = false;
                     let args = self.deeper(|p| {
@@ -1443,7 +1449,7 @@ impl<'a> Go<'a> {
                     })?;
                     node!(self, CallExpr, s, { fun: x, args: args, ellipsis: Opt(spread) })
                 }
-                "{" => {
+                b"{" => {
                     match self.kind(x) {
                         K::Ident | K::SelectorExpr | K::IndexExpr | K::IndexListExpr if self.level >= 0 => {}
                         K::ArrayType | K::StructType | K::MapType => {}

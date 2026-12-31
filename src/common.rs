@@ -262,6 +262,48 @@ const WORD: [bool; 256] = {
     t
 };
 
+/// A language's reserved words, in a table without collisions that is made while compiling.
+pub(crate) struct Keywords {
+    slots: [(u32, &'static str); 256],
+    factor: u32,
+}
+
+impl Keywords {
+    pub const fn new(words: &[&'static str]) -> Self {
+        let mut factor = 0x9e37_79b1u32;
+        'search: loop {
+            let mut slots = [(0, ""); 256];
+            let mut i = 0;
+            while i < words.len() {
+                let key = Self::key(words[i].as_bytes());
+                let slot = (key.wrapping_mul(factor) >> 24) as usize;
+                if slots[slot].0 != 0 {
+                    factor = factor.wrapping_mul(0x0101_6b55) | 1;
+                    continue 'search;
+                }
+                slots[slot] = (key, words[i]);
+                i += 1;
+            }
+            return Keywords { slots, factor };
+        }
+    }
+    /// The length and three characters, which differ between any two reserved words of a language.
+    #[inline(always)]
+    const fn key(b: &[u8]) -> u32 {
+        let n = b.len();
+        if n == 0 {
+            return 0;
+        }
+        (n as u32 & 0xff) | (b[0] as u32) << 8 | (b[n / 2] as u32) << 16 | (b[n - 1] as u32) << 24
+    }
+    #[inline(always)]
+    pub fn contains(&self, b: &[u8]) -> bool {
+        let key = Self::key(b);
+        let slot = &self.slots[(key.wrapping_mul(self.factor) >> 24) as usize];
+        slot.0 == key && slot.1.as_bytes() == b
+    }
+}
+
 /// The value of a short decimal integer, which is what nearly all number literals are.
 #[inline]
 pub(crate) fn small_int(t: &str) -> Option<f64> {
@@ -350,8 +392,20 @@ macro_rules! common_methods {
         fn bump(&mut self) -> Token {
             let t = self.c.tok;
             self.c.prev_end = t.end;
-            self.c.tok = self.lex();
+            self.advance();
             t
+        }
+        /// Lexes the next token in place. Returning it to many callers instead would mean copying it right after writing
+        /// it in parts, which stalls the processor.
+        #[inline(never)]
+        fn advance(&mut self) {
+            let t = self.lex();
+            let tok = &mut self.c.tok;
+            tok.start = t.start;
+            tok.end = t.end;
+            tok.kind = t.kind;
+            tok.nl = t.nl;
+            tok.keyword = t.keyword;
         }
         // Always inline, so that comparing with a literal takes an instruction or two.
         #[inline(always)]
@@ -387,6 +441,12 @@ macro_rules! common_methods {
                 return self.fail("");
             }
             self.fail(format!("Expected `{s}` but found {}", self.found()))
+        }
+        /// The text of the current token, as bytes. Matching on these compiles to a decision tree, but matching on a `str`
+        /// compares it with one literal after another.
+        #[inline(always)]
+        fn bytes(&self) -> &'a [u8] {
+            &self.c.src.as_bytes()[self.c.tok.start as usize..self.c.tok.end as usize]
         }
         #[inline]
         fn text(&self) -> &'a str {
@@ -462,7 +522,8 @@ macro_rules! common_methods {
         #[allow(dead_code)]
         fn peek(&mut self) -> (&'a str, Token) {
             let m = self.c.mark();
-            let t = self.lex();
+            self.advance();
+            let t = self.c.tok;
             let s = self.c.slice(t.start, t.end);
             self.c.reset(m);
             (s, t)

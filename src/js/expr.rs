@@ -23,7 +23,24 @@ fn precedence(t: &str) -> Option<u8> {
 }
 
 fn is_assign_op(t: &str) -> bool {
-    matches!(t, "=" | "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "<<=" | ">>=" | ">>>=" | "&=" | "|=" | "^=" | "&&=" | "||=" | "??=")
+    matches!(
+        t.as_bytes(),
+        b"=" | b"+="
+            | b"-="
+            | b"*="
+            | b"/="
+            | b"%="
+            | b"**="
+            | b"<<="
+            | b">>="
+            | b">>>="
+            | b"&="
+            | b"|="
+            | b"^="
+            | b"&&="
+            | b"||="
+            | b"??="
+    )
 }
 
 impl<'a> Js<'a> {
@@ -452,9 +469,9 @@ impl<'a> Js<'a> {
         let s = self.start();
         let t = self.text();
         match self.c.tok.kind {
-            Tk::Punct => match t {
-                "!" | "~" | "+" | "-" => return self.unary_op(),
-                "++" | "--" => {
+            Tk::Punct => match t.as_bytes() {
+                b"!" | b"~" | b"+" | b"-" => return self.unary_op(),
+                b"++" | b"--" => {
                     let op = Self::static_text(t);
                     self.bump();
                     let arg = self.nest(Self::unary)?;
@@ -464,7 +481,7 @@ impl<'a> Js<'a> {
                     }
                     return Ok(node!(self, UpdateExpression, s, { operator: op, prefix: true, argument: arg }));
                 }
-                "<" if self.ts && !self.jsx => {
+                b"<" if self.ts && !self.jsx => {
                     self.bump();
                     let ty = if self.at("const") {
                         let cs = self.start();
@@ -480,9 +497,9 @@ impl<'a> Js<'a> {
                 }
                 _ => {}
             },
-            Tk::Word => match t {
-                "typeof" | "void" | "delete" => return self.unary_op(),
-                "await" if self.in_async => {
+            Tk::Word => match t.as_bytes() {
+                b"typeof" | b"void" | b"delete" => return self.unary_op(),
+                b"await" if self.in_async => {
                     let t = self.bump();
                     self.check_suspend(Span::new(t.start, t.end));
                     let arg = self.nest(Self::unary)?;
@@ -528,6 +545,9 @@ impl<'a> Js<'a> {
         let mut chained = false;
         loop {
             if self.is(Tk::Template) {
+                if chained {
+                    return self.fail("Tagged templates cannot be used in an optional chain");
+                }
                 let quasi = self.template(true)?;
                 e = node!(self, TaggedTemplateExpression, s, { tag: e, quasi: quasi });
                 continue;
@@ -699,6 +719,9 @@ impl<'a> Js<'a> {
             return self.fail("Cannot use `new` with a dynamic import");
         }
         let base = if self.at("new") { self.nest(Self::new_expr)? } else { self.primary()? };
+        if self.c.ast.kind(base) == K::ImportExpression && self.c.ast.span(base).start == cs {
+            return self.fail("Cannot use `new` with a dynamic import");
+        }
         let mut callee = self.tail(cs, base, false)?;
         let mut ta = None;
         if self.c.ast.kind(callee) == K::TSInstantiationExpression && self.c.ast.span(callee).end == self.c.prev_end {
@@ -725,8 +748,8 @@ impl<'a> Js<'a> {
             }
             Tk::Str => self.string_lit(),
             Tk::Template => self.template(false),
-            Tk::Punct => match self.text() {
-                "(" => {
+            Tk::Punct => match self.bytes() {
+                b"(" => {
                     self.bump();
                     let e = self.bracketed(Self::expr)?;
                     self.expect(")")?;
@@ -735,9 +758,9 @@ impl<'a> Js<'a> {
                     }
                     Ok(e)
                 }
-                "[" => self.array(),
-                "{" => self.object(),
-                "/" | "/=" => {
+                b"[" => self.array(),
+                b"{" => self.object(),
+                b"/" | b"/=" => {
                     let end = self.relex_regex()?;
                     let flags = self.c.slice(end + 1, self.c.tok.end);
                     if flags.char_indices().any(|(i, c)| !"dgimsuvy".contains(c) || flags[..i].contains(c))
@@ -751,8 +774,8 @@ impl<'a> Js<'a> {
                     let regex = node!(self, Record, s, { pattern: Span::new(s + 1, end), flags: Span::new(end + 1, t.end) });
                     Ok(node!(self, Literal, s, { value: None::<bool>, raw: Span::new(s, t.end), regex: regex }))
                 }
-                "<" if self.jsx => self.jsx_expr(),
-                "@" => {
+                b"<" if self.jsx => self.jsx_expr(),
+                b"@" => {
                     let d = self.decorators()?;
                     self.class(s, d, false, false, false)
                 }
@@ -811,6 +834,11 @@ impl<'a> Js<'a> {
         if self.at(".") {
             let meta = node!(self, Identifier, s, { name: "import" });
             self.bump();
+            if self.at_any(&["defer", "source"]) {
+                let phase = if self.at("defer") { "defer" } else { "source" };
+                self.bump();
+                return self.import_call(s, Some(phase));
+            }
             if !self.at("meta") {
                 return self.unexpected();
             }
@@ -820,13 +848,18 @@ impl<'a> Js<'a> {
             }
             return Ok(node!(self, MetaProperty, s, { meta: meta, property: property }));
         }
+        self.import_call(s, None)
+    }
+
+    /// The arguments of `import()`, `import.defer()` or `import.source()`.
+    fn import_call(&mut self, s: u32, phase: Option<&'static str>) -> R<NodeId> {
         self.expect("(")?;
         self.bracketed(|p| {
             let source = p.assign()?;
             let options = if p.eat(",") && !p.at(")") { Some(p.assign()?) } else { None };
             p.eat(",");
             p.expect(")")?;
-            Ok(node!(p, ImportExpression, s, { source: source, options: options }))
+            Ok(node!(p, ImportExpression, s, { phase: Opt(phase), source: source, options: options }))
         })
     }
 
@@ -923,7 +956,7 @@ impl<'a> Js<'a> {
             let mut has_prototype = false;
             while !p.at("}") {
                 let t = p.c.tok;
-                let proto = matches!(p.text(), "__proto__" | "\"__proto__\"" | "'__proto__'") && p.peek().0 == ":";
+                let proto = matches!(p.bytes(), b"__proto__" | b"\"__proto__\"" | b"'__proto__'") && p.peek().0 == ":";
                 if proto && std::mem::replace(&mut has_prototype, true) {
                     p.cover.push((t.start, "An object can only have one `__proto__`"));
                 }
@@ -941,7 +974,7 @@ impl<'a> Js<'a> {
     fn property(&mut self) -> R<NodeId> {
         let s = self.start();
         let (mut is_async, mut is_gen, mut kind) = (false, false, "init");
-        let ends = |t: &str| matches!(t, "," | ":" | "(" | "}" | "=" | "<");
+        let ends = |t: &str| matches!(t.as_bytes(), b"," | b":" | b"(" | b"}" | b"=" | b"<");
         if self.at("async") && {
             let (n, t) = self.peek();
             !ends(n) && !t.nl

@@ -7,19 +7,23 @@ use crate::{Diagnostic, Span};
 
 struct Py<'a> {
     c: Core<'a>,
-    indents: Vec<u32>,
+    /// The columns of the open blocks, with tabs counted up to 8 columns wide and then as one.
+    indents: Vec<(u32, u32)>,
     /// Open brackets: line breaks are insignificant inside them.
     parens: u32,
     line_start: bool,
     pending_dedents: u32,
+    /// How many format specifications of f-strings surround the current field.
+    spec_depth: u32,
 }
 
 pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core<'_> {
-    let mut p = Py { c: Core::new(src, stack, buffers), indents: vec![0], parens: 0, line_start: true, pending_dedents: 0 };
+    let mut p =
+        Py { c: Core::new(src, stack, buffers), indents: vec![(0, 0)], parens: 0, line_start: true, pending_dedents: 0, spec_depth: 0 };
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }
-    p.c.tok = p.lex();
+    p.advance();
     let body = p.statements(true);
     p.c.prev_end = src.len() as u32;
     let root = node!(p, Module, 0, { body: body });
@@ -32,45 +36,14 @@ const PUNCT: [Op; 24] = operators([
     ">>", "**", "//",
 ]);
 
+static KEYWORDS: Keywords = Keywords::new(&[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def", "del", "elif", "else", "except",
+    "finally", "for", "from", "global", "if", "import", "in", "is", "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try",
+    "while", "with", "yield",
+]);
+
 fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "False"
-            | "None"
-            | "True"
-            | "and"
-            | "as"
-            | "assert"
-            | "async"
-            | "await"
-            | "break"
-            | "class"
-            | "continue"
-            | "def"
-            | "del"
-            | "elif"
-            | "else"
-            | "except"
-            | "finally"
-            | "for"
-            | "from"
-            | "global"
-            | "if"
-            | "import"
-            | "in"
-            | "is"
-            | "lambda"
-            | "nonlocal"
-            | "not"
-            | "or"
-            | "pass"
-            | "raise"
-            | "return"
-            | "try"
-            | "while"
-            | "with"
-            | "yield"
-    )
+    KEYWORDS.contains(t.as_bytes())
 }
 
 /// Length of a string prefix and opening quote at the start of `b`.
@@ -89,8 +62,9 @@ fn string_start(b: &[u8]) -> Option<usize> {
 // ---- lexer ---------------------------------------------------------------
 
 impl<'a> Py<'a> {
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize) -> Token {
-        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        let keyword = kind == Tk::Word && KEYWORDS.contains(&self.c.src.as_bytes()[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl: false, keyword }
     }
 
@@ -109,6 +83,7 @@ impl<'a> Py<'a> {
         self.c.comment(s, false);
     }
 
+    #[inline(always)]
     fn lex(&mut self) -> Token {
         if self.pending_dedents > 0 {
             self.pending_dedents -= 1;
@@ -116,13 +91,13 @@ impl<'a> Py<'a> {
         }
         if self.line_start && self.parens == 0 {
             // Measure the indentation of the next non-blank line.
-            let mut col = 0;
+            // `narrow` counts a tab as one column. If the two disagree, the meaning depends on the width of a tab.
+            let (mut col, mut narrow) = (0, 0);
             loop {
                 match self.c.byte(0) {
-                    b' ' => col += 1,
-                    b'\t' => col = (col / 8 + 1) * 8,
-                    0x0c => col = 0,
-                    b'\r' | b'\n' => col = 0,
+                    b' ' => (col, narrow) = (col + 1, narrow + 1),
+                    b'\t' => (col, narrow) = ((col / 8 + 1) * 8, narrow + 1),
+                    0x0c | b'\r' | b'\n' => (col, narrow) = (0, 0),
                     b'\\' if matches!(self.c.byte(1), b'\n' | b'\r') => {
                         self.c.pos += 1 + usize::from(self.c.byte(1) == b'\r' && self.c.byte(2) == b'\n');
                     }
@@ -137,20 +112,27 @@ impl<'a> Py<'a> {
             // Stay at a line start once input ends, so that `Eof` repeats.
             self.line_start = self.c.pos >= self.c.src.len();
             if self.line_start {
-                col = 0;
+                (col, narrow) = (0, 0);
             }
-            let top = *self.indents.last().unwrap();
+            let (top, narrow_top) = *self.indents.last().unwrap();
+            if col >= top && col.cmp(&top) != narrow.cmp(&narrow_top) {
+                self.mixed_tabs();
+            }
             if col > top {
-                self.indents.push(col);
+                self.indents.push((col, narrow));
                 return self.empty(Tk::Indent);
             }
             if col < top {
-                while *self.indents.last().unwrap() > col {
+                while self.indents.last().unwrap().0 > col {
                     self.indents.pop();
                     self.pending_dedents += 1;
                 }
-                if *self.indents.last().unwrap() != col {
-                    self.indents.push(col);
+                let (top, narrow_top) = *self.indents.last().unwrap();
+                if top == col && narrow_top != narrow {
+                    self.mixed_tabs();
+                }
+                if top != col {
+                    self.indents.push((col, narrow));
                     self.pending_dedents -= 1;
                     let at = Span::new(self.c.pos as u32, self.c.pos as u32);
                     self.report(at, "Unindent does not match any outer indentation level");
@@ -222,6 +204,12 @@ impl<'a> Py<'a> {
         }
     }
 
+    #[cold]
+    fn mixed_tabs(&mut self) {
+        let at = Span::new(self.c.pos as u32, self.c.pos as u32);
+        self.report(at, "Tabs and spaces are mixed inconsistently in this indentation");
+    }
+
     fn number(&mut self, s: usize) -> Token {
         let digits = |p: &mut Self| {
             while p.c.byte(0).is_ascii_digit() || (p.c.byte(0) == b'_' && p.c.byte(1).is_ascii_digit()) {
@@ -248,6 +236,10 @@ impl<'a> Py<'a> {
             if self.c.byte(0) == b'.' {
                 float = true;
                 self.c.pos += 1;
+                if self.c.byte(0) == b'_' {
+                    self.c.eat_word();
+                    return self.bad(s, "Invalid number literal");
+                }
                 digits(self);
             }
             let sign = usize::from(matches!(self.c.byte(1), b'+' | b'-'));
@@ -378,7 +370,7 @@ fn cook(s: &str, bytes: bool) -> Result<String, &'static str> {
 
 struct State {
     mark: Mark,
-    indents: Vec<u32>,
+    indents: Vec<(u32, u32)>,
     parens: u32,
     line_start: bool,
     pending: u32,
@@ -554,22 +546,22 @@ impl<'a> Py<'a> {
 
     fn statement(&mut self, out: &mut Vec<NodeId>) -> R<()> {
         let s = self.start();
-        let n = match self.text() {
-            "if" => self.if_statement()?,
-            "while" => {
+        let n = match self.bytes() {
+            b"if" => self.if_statement()?,
+            b"while" => {
                 self.bump();
                 let test = self.named()?;
                 let body = self.block()?;
                 let orelse = self.else_block()?;
                 node!(self, While, s, { test: test, body: body, orelse: orelse })
             }
-            "for" => self.for_statement(s, false)?,
-            "try" => self.try_statement()?,
-            "with" => self.with_statement(s, false)?,
-            "def" => self.function(s, Vec::new(), false)?,
-            "class" => self.class(Vec::new())?,
-            "async" => self.async_statement(Vec::new())?,
-            "@" => {
+            b"for" => self.for_statement(s, false)?,
+            b"try" => self.try_statement()?,
+            b"with" => self.with_statement(s, false)?,
+            b"def" => self.function(s, Vec::new(), false)?,
+            b"class" => self.class(Vec::new())?,
+            b"async" => self.async_statement(Vec::new())?,
+            b"@" => {
                 let mut d = self.c.ast.list();
                 while self.eat("@") {
                     d.push(self.named()?);
@@ -579,14 +571,14 @@ impl<'a> Py<'a> {
                     self.bump_layout();
                 }
                 let s = self.start();
-                match self.text() {
-                    "def" => self.function(s, d, false)?,
-                    "class" => self.class(d)?,
-                    "async" => self.async_statement(d)?,
+                match self.bytes() {
+                    b"def" => self.function(s, d, false)?,
+                    b"class" => self.class(d)?,
+                    b"async" => self.async_statement(d)?,
                     _ => return self.fail("Expected a function or class after decorators"),
                 }
             }
-            "match" => match self.match_statement()? {
+            b"match" => match self.match_statement()? {
                 Some(m) => m,
                 None => return self.simple_line(out),
             },
@@ -599,10 +591,10 @@ impl<'a> Py<'a> {
     fn async_statement(&mut self, decorators: Vec<NodeId>) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        match self.text() {
-            "def" => self.function(s, decorators, true),
-            "for" if decorators.is_empty() => self.for_statement(s, true),
-            "with" if decorators.is_empty() => self.with_statement(s, true),
+        match self.bytes() {
+            b"def" => self.function(s, decorators, true),
+            b"for" if decorators.is_empty() => self.for_statement(s, true),
+            b"with" if decorators.is_empty() => self.with_statement(s, true),
             _ => self.unexpected(),
         }
     }
@@ -701,7 +693,14 @@ impl<'a> Py<'a> {
         while self.at("except") {
             let hs = self.start();
             self.bump();
-            star |= self.eat("*");
+            let starred = self.eat("*");
+            if !handlers.is_empty() && starred != star {
+                return self.fail("`except` and `except*` cannot be used together");
+            }
+            star = starred;
+            if star && self.at(":") {
+                return self.fail("`except*` needs a type");
+            }
             let mut ty = None;
             let mut name = None;
             if !self.at(":") {
@@ -745,7 +744,7 @@ impl<'a> Py<'a> {
         self.expect("(")?;
         let args = self.parameters(")", true)?;
         self.expect(")")?;
-        let returns = if self.eat("->") { Some(self.star_exprs()?) } else { None };
+        let returns = if self.eat("->") { Some(self.expr()?) } else { None };
         let body = self.block()?;
         Ok(if is_async {
             node!(self, AsyncFunctionDef, s, {
@@ -761,7 +760,14 @@ impl<'a> Py<'a> {
         self.bump();
         let name = self.name_span()?;
         let tp = self.type_params()?;
+        let open = self.start();
         let (bases, keywords) = if self.at("(") { self.args()? } else { (Vec::new(), Vec::new()) };
+        if let Some(&b) = bases.first() {
+            let span = self.c.ast.span(b);
+            if self.c.ast.kind(b) == K::GeneratorExp && span.start == open {
+                self.report(span, "A base class cannot be a generator without parentheses");
+            }
+        }
         let body = self.block()?;
         Ok(node!(self, ClassDef, s, {
             name: name, type_params: tp, bases: bases, keywords: keywords, body: body, decorator_list: decorators }))
@@ -776,14 +782,17 @@ impl<'a> Py<'a> {
             let s = self.start();
             v.push(if self.eat("*") {
                 let name = self.name_span()?;
-                node!(self, TypeVarTuple, s, { name: name })
+                let default = if self.eat("=") { Some(self.star_or(Self::expr)?) } else { None };
+                node!(self, TypeVarTuple, s, { name: name, default_value: Opt(default) })
             } else if self.eat("**") {
                 let name = self.name_span()?;
-                node!(self, ParamSpec, s, { name: name })
+                let default = if self.eat("=") { Some(self.expr()?) } else { None };
+                node!(self, ParamSpec, s, { name: name, default_value: Opt(default) })
             } else {
                 let name = self.name_span()?;
                 let bound = if self.eat(":") { Some(self.expr()?) } else { None };
-                node!(self, TypeVar, s, { name: name, bound: bound })
+                let default = if self.eat("=") { Some(self.expr()?) } else { None };
+                node!(self, TypeVar, s, { name: name, bound: bound, default_value: Opt(default) })
             });
             if !self.eat(",") {
                 break;
@@ -823,7 +832,7 @@ impl<'a> Py<'a> {
                 star = true;
                 if !self.at(",") {
                     vararg = Some(self.parameter(annotated, true)?);
-                } else if self.look().0 == close {
+                } else if matches!(self.look().0, n if n == close || n == "**") {
                     return self.fail("Named parameters must follow a bare `*`");
                 }
             } else {
@@ -872,42 +881,48 @@ impl<'a> Py<'a> {
         Ok(node!(self, Identifier, s, { name: name }))
     }
 
-    fn dotted(&mut self) -> R<Span> {
+    /// `a.b.c`, without any spaces around the dots.
+    fn dotted(&mut self) -> R<Raw> {
         let mut sp = self.name_span()?;
         while self.eat(".") {
             sp.end = self.name_span()?.end;
         }
-        Ok(sp)
+        let text = self.c.slice(sp.start, sp.end);
+        if !text.contains(|c: char| c.is_ascii_whitespace() || c == '\\') {
+            return Ok(Raw::Text(sp));
+        }
+        let name: String = text.split(|c: char| c.is_ascii_whitespace() || c == '\\').collect();
+        Ok(name.into_raw(&mut self.c.ast))
     }
 
     fn simple(&mut self) -> R<NodeId> {
         let s = self.start();
         if self.is(Tk::Word) {
-            match self.text() {
-                "pass" => {
+            match self.bytes() {
+                b"pass" => {
                     self.bump();
                     return Ok(node!(self, Pass, s, {}));
                 }
-                "break" => {
+                b"break" => {
                     self.bump();
                     return Ok(node!(self, Break, s, {}));
                 }
-                "continue" => {
+                b"continue" => {
                     self.bump();
                     return Ok(node!(self, Continue, s, {}));
                 }
-                "return" => {
+                b"return" => {
                     self.bump();
                     let v = if self.ends_expr() { None } else { Some(self.star_exprs()?) };
                     return Ok(node!(self, Return, s, { value: v }));
                 }
-                "raise" => {
+                b"raise" => {
                     self.bump();
                     let exc = if self.ends_expr() { None } else { Some(self.expr()?) };
                     let cause = if exc.is_some() && self.eat("from") { Some(self.expr()?) } else { None };
                     return Ok(node!(self, Raise, s, { exc: exc, cause: cause }));
                 }
-                "global" | "nonlocal" => {
+                b"global" | b"nonlocal" => {
                     let global = self.at("global");
                     self.bump();
                     let mut names = vec![self.identifier()?];
@@ -916,7 +931,7 @@ impl<'a> Py<'a> {
                     }
                     return Ok(if global { node!(self, Global, s, { names: names }) } else { node!(self, Nonlocal, s, { names: names }) });
                 }
-                "del" => {
+                b"del" => {
                     self.bump();
                     let mut targets = self.c.ast.list();
                     loop {
@@ -929,21 +944,21 @@ impl<'a> Py<'a> {
                     }
                     return Ok(node!(self, Delete, s, { targets: targets }));
                 }
-                "assert" => {
+                b"assert" => {
                     self.bump();
                     let test = self.expr()?;
                     let msg = if self.eat(",") { Some(self.expr()?) } else { None };
                     return Ok(node!(self, Assert, s, { test: test, msg: msg }));
                 }
-                "import" => return self.import(false),
-                "from" => return self.import_from(false),
-                "lazy" if matches!(self.look(), ("import" | "from", Tk::Word)) => {
+                b"import" => return self.import(false),
+                b"from" => return self.import_from(false),
+                b"lazy" if matches!(self.look(), ("import" | "from", Tk::Word)) => {
                     self.bump();
                     let n = if self.at("import") { self.import(true)? } else { self.import_from(true)? };
                     self.c.ast.set_span(n, Span::new(s, self.c.prev_end));
                     return Ok(n);
                 }
-                "type"
+                b"type"
                     if {
                         let (t, k) = self.look();
                         k == Tk::Word && !is_keyword(t)
@@ -1144,6 +1159,9 @@ impl<'a> Py<'a> {
                 n = node!(p, MatchOr, s, { patterns: v });
             }
             if p.eat("as") {
+                if p.at("_") {
+                    return p.fail("`_` cannot be a name here");
+                }
                 let name = p.name_span()?;
                 n = node!(p, MatchAs, s, { pattern: n, name: name });
             }
@@ -1155,12 +1173,12 @@ impl<'a> Py<'a> {
         let s = self.start();
         match self.c.tok.kind {
             Tk::Num | Tk::Str | Tk::Template => {
-                let v = self.arith()?;
+                let v = self.pattern_literal(false)?;
                 Ok(node!(self, MatchValue, s, { value: v }))
             }
             Tk::Punct => match self.text() {
-                "-" => {
-                    let v = self.arith()?;
+                "-" | "+" => {
+                    let v = self.pattern_literal(false)?;
                     Ok(node!(self, MatchValue, s, { value: v }))
                 }
                 open @ ("(" | "[") => {
@@ -1186,9 +1204,14 @@ impl<'a> Py<'a> {
                     let (mut keys, mut patterns, mut rest) = (self.c.ast.list(), self.c.ast.list(), None);
                     while !self.at("}") {
                         if self.eat("**") {
+                            if self.at("_") {
+                                return self.fail("`_` cannot be a name here");
+                            }
                             rest = Some(self.name_span()?);
+                            self.eat(",");
+                            break;
                         } else {
-                            keys.push(self.arith()?);
+                            keys.push(self.pattern_literal(true)?);
                             self.expect(":")?;
                             patterns.push(self.pattern()?);
                         }
@@ -1203,7 +1226,7 @@ impl<'a> Py<'a> {
             },
             Tk::Word => {
                 let t = self.text();
-                if matches!(t, "None" | "True" | "False") {
+                if matches!(t.as_bytes(), b"None" | b"True" | b"False") {
                     self.bump();
                     let v = match t {
                         "None" => Raw::Null,
@@ -1248,6 +1271,40 @@ impl<'a> Py<'a> {
         }
     }
 
+    /// A string, a number with a sign and an imaginary part, or, as a key, also a dotted name.
+    fn pattern_literal(&mut self, key: bool) -> R<NodeId> {
+        let v = self.arith()?;
+        let (kind, child) = (|n: NodeId| self.c.ast.kind(n), |n: NodeId, f| self.c.ast.raw_node(n, f));
+        let imaginary = |n: NodeId| self.c.slice_of(n).ends_with(['j', 'J']);
+        let number = |n: NodeId| kind(n) == K::Constant && self.c.slice_of(n).starts_with(|c: char| c == '.' || c.is_ascii_digit());
+        let signed = |n: NodeId| {
+            let sign = child(n, name!("op")).is_some_and(|o| matches!(kind(o), K::USub | K::UAdd));
+            number(n) || (kind(n) == K::UnaryOp && sign && child(n, name!("operand")).is_some_and(number))
+        };
+        let valid = match kind(v) {
+            K::BinOp => {
+                let op = child(v, name!("op")).is_some_and(|o| matches!(kind(o), K::Add | K::Sub));
+                let left = child(v, name!("left")).is_some_and(|n| signed(n) && !imaginary(n));
+                op && left && child(v, name!("right")).is_some_and(|n| number(n) && imaginary(n))
+            }
+            K::UnaryOp => signed(v),
+            K::Attribute => {
+                let mut n = v;
+                while let (K::Attribute, Some(inner)) = (kind(n), child(n, name!("value"))) {
+                    n = inner;
+                }
+                key && kind(n) == K::Name
+            }
+            K::Constant | K::JoinedStr | K::TemplateStr => true,
+            _ => false,
+        };
+        if !valid {
+            let message = "A pattern can only contain plain literals and names".into();
+            return Err(Box::new(Diagnostic { message, span: self.c.ast.span(v) }));
+        }
+        Ok(v)
+    }
+
     // ---- expressions -----------------------------------------------------------
 
     fn ends_expr(&self) -> bool {
@@ -1255,9 +1312,9 @@ impl<'a> Py<'a> {
             Tk::Newline | Tk::Eof | Tk::Dedent | Tk::Indent => true,
             Tk::Punct => {
                 let t = self.text();
-                matches!(t, ")" | "]" | "}" | ":" | ";" | "=" | "!") || (t.len() > 1 && t.ends_with('='))
+                matches!(t.as_bytes(), b")" | b"]" | b"}" | b":" | b";" | b"=" | b"!") || (t.len() > 1 && t.ends_with('='))
             }
-            Tk::Word => matches!(self.text(), "in" | "from" | "for" | "if" | "async"),
+            Tk::Word => matches!(self.bytes(), b"in" | b"from" | b"for" | b"if" | b"async"),
             _ => false,
         }
     }
@@ -1393,16 +1450,16 @@ impl<'a> Py<'a> {
         let (mut ops, mut rest) = (self.c.ast.list(), self.c.ast.list());
         loop {
             let os = self.start();
-            let k = match self.text() {
-                "<" => K::Lt,
-                ">" => K::Gt,
-                "==" => K::Eq,
-                ">=" => K::GtE,
-                "<=" => K::LtE,
-                "!=" => K::NotEq,
-                "in" => K::In,
-                "is" => K::Is,
-                "not" if self.look().0 == "in" => {
+            let k = match self.bytes() {
+                b"<" => K::Lt,
+                b">" => K::Gt,
+                b"==" => K::Eq,
+                b">=" => K::GtE,
+                b"<=" => K::LtE,
+                b"!=" => K::NotEq,
+                b"in" => K::In,
+                b"is" => K::Is,
+                b"not" if self.look().0 == "in" => {
                     self.bump();
                     K::NotIn
                 }
@@ -1431,13 +1488,13 @@ impl<'a> Py<'a> {
         let s = self.start();
         let mut left = self.factor()?;
         while self.is(Tk::Punct) {
-            let prec = match self.text() {
-                "|" => 1,
-                "^" => 2,
-                "&" => 3,
-                "<<" | ">>" => 4,
-                "+" | "-" => 5,
-                "*" | "/" | "//" | "%" | "@" => 6,
+            let prec = match self.bytes() {
+                b"|" => 1,
+                b"^" => 2,
+                b"&" => 3,
+                b"<<" | b">>" => 4,
+                b"+" | b"-" => 5,
+                b"*" | b"/" | b"//" | b"%" | b"@" => 6,
                 _ => break,
             };
             if prec < min {
@@ -1452,10 +1509,10 @@ impl<'a> Py<'a> {
 
     fn factor(&mut self) -> R<NodeId> {
         let s = self.start();
-        let k = match self.text() {
-            "+" => K::UAdd,
-            "-" => K::USub,
-            "~" => K::Invert,
+        let k = match self.bytes() {
+            b"+" => K::UAdd,
+            b"-" => K::USub,
+            b"~" => K::Invert,
             _ => {
                 let e = self.primary()?;
                 if self.at("**") {
@@ -1475,6 +1532,9 @@ impl<'a> Py<'a> {
         let s = self.start();
         if self.at("await") {
             self.bump();
+            if self.at("await") {
+                return self.unexpected();
+            }
             let v = self.nest(Self::primary)?;
             return Ok(node!(self, Await, s, { value: v }));
         }
@@ -1524,6 +1584,10 @@ impl<'a> Py<'a> {
                     Some(l) => Ok(l),
                     None => p.unexpected(),
                 };
+            }
+            if lower.is_some_and(|l| p.c.ast.kind(l) == K::NamedExpr && p.c.ast.span(l).start == s) && !p.c.slice(s, s + 1).starts_with('(')
+            {
+                return p.fail("`:=` needs parentheses in a slice");
             }
             p.bump();
             let upper = if ends(p) { None } else { Some(p.expr()?) };
@@ -1638,12 +1702,12 @@ impl<'a> Py<'a> {
             Tk::Str | Tk::Template => self.strings(),
             Tk::Word => {
                 let t = self.text();
-                match t {
-                    "None" => {
+                match t.as_bytes() {
+                    b"None" => {
                         self.bump();
                         Ok(node!(self, Constant, s, { value: None::<bool>, literal: "None" }))
                     }
-                    "True" | "False" => {
+                    b"True" | b"False" => {
                         self.bump();
                         Ok(node!(self, Constant, s, { value: t == "True", literal: "bool" }))
                     }
@@ -1654,12 +1718,12 @@ impl<'a> Py<'a> {
                     }
                 }
             }
-            Tk::Punct => match self.text() {
-                "..." => {
+            Tk::Punct => match self.bytes() {
+                b"..." => {
                     self.bump();
                     Ok(node!(self, Constant, s, { value: None::<bool>, literal: "Ellipsis" }))
                 }
-                "(" => {
+                b"(" => {
                     self.bump();
                     if self.eat(")") {
                         return Ok(node!(self, Tuple, s, { elts: Vec::<NodeId>::new(), ctx: "Load" }));
@@ -1685,7 +1749,7 @@ impl<'a> Py<'a> {
                     let v = self.elements(first, ")")?;
                     Ok(node!(self, Tuple, s, { elts: v, ctx: "Load" }))
                 }
-                "[" => {
+                b"[" => {
                     self.bump();
                     if self.eat("]") {
                         return Ok(node!(self, List, s, { elts: Vec::<NodeId>::new(), ctx: "Load" }));
@@ -1699,7 +1763,7 @@ impl<'a> Py<'a> {
                     let v = self.elements(first, "]")?;
                     Ok(node!(self, List, s, { elts: v, ctx: "Load" }))
                 }
-                "{" => self.dict_or_set(),
+                b"{" => self.dict_or_set(),
                 _ => self.unexpected(),
             },
             _ => self.unexpected(),
@@ -1819,7 +1883,7 @@ impl<'a> Py<'a> {
                 let quote = text.as_bytes()[q];
                 self.fstring_body(Some((quote, n)), raw, &mut p)?;
                 self.c.prev_end = self.c.pos as u32;
-                self.c.tok = self.lex();
+                self.advance();
             } else {
                 let body = &text[q + n..text.len() - n];
                 if is_bytes && !body.is_ascii() {
@@ -1943,8 +2007,17 @@ impl<'a> Py<'a> {
         self.c.pos += 1;
         let parens = self.parens;
         self.parens += 1;
-        self.c.tok = self.lex();
-        let value = self.star_or_yield()?;
+        self.advance();
+        if self.at("lambda") {
+            return self.fail("A `lambda` in an f-string needs parentheses");
+        }
+        if self.spec_depth > 2 {
+            return self.fail("The fields of this f-string are nested too deeply");
+        }
+        let spec_depth = std::mem::take(&mut self.spec_depth);
+        let value = self.star_or_yield();
+        self.spec_depth = spec_depth;
+        let value = value?;
         let source = Span::new(s + 1, self.start());
         let mut conversion = -1.0;
         if self.at("=") {
@@ -1958,8 +2031,11 @@ impl<'a> Py<'a> {
         }
         self.flush(p, s);
         if self.eat("!") {
-            conversion = match self.text() {
-                "r" | "s" | "a" => f64::from(self.text().as_bytes()[0]),
+            if self.start() != self.c.prev_end {
+                return self.fail("The conversion must directly follow the `!`");
+            }
+            conversion = match self.bytes() {
+                b"r" | b"s" | b"a" => f64::from(self.text().as_bytes()[0]),
                 _ => return self.fail("Expected `r`, `s` or `a` after `!` in an f-string"),
             };
             self.bump();
@@ -1971,7 +2047,10 @@ impl<'a> Py<'a> {
         if self.at(":") {
             let ss = self.start();
             let mut inner = Pieces::default();
-            self.nest(|q| q.fstring_body(None, raw, &mut inner))?;
+            self.spec_depth += 1;
+            let r = self.nest(|q| q.fstring_body(None, raw, &mut inner));
+            self.spec_depth -= 1;
+            r?;
             let end = self.c.pos as u32;
             self.flush(&mut inner, end);
             let values = inner.values.into_raw(&mut self.c.ast);
@@ -1994,20 +2073,20 @@ impl<'a> Py<'a> {
 }
 
 fn operator(t: &str) -> Option<K> {
-    Some(match t {
-        "+" => K::Add,
-        "-" => K::Sub,
-        "*" => K::Mult,
-        "@" => K::MatMult,
-        "/" => K::Div,
-        "%" => K::Mod,
-        "**" => K::Pow,
-        "<<" => K::LShift,
-        ">>" => K::RShift,
-        "|" => K::BitOr,
-        "^" => K::BitXor,
-        "&" => K::BitAnd,
-        "//" => K::FloorDiv,
+    Some(match t.as_bytes() {
+        b"+" => K::Add,
+        b"-" => K::Sub,
+        b"*" => K::Mult,
+        b"@" => K::MatMult,
+        b"/" => K::Div,
+        b"%" => K::Mod,
+        b"**" => K::Pow,
+        b"<<" => K::LShift,
+        b">>" => K::RShift,
+        b"|" => K::BitOr,
+        b"^" => K::BitXor,
+        b"&" => K::BitAnd,
+        b"//" => K::FloorDiv,
         _ => return None,
     })
 }

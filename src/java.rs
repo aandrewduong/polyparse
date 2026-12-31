@@ -25,7 +25,7 @@ pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }
-    p.c.tok = p.lex();
+    p.advance();
     p.unit();
     p.c
 }
@@ -35,67 +35,68 @@ const PUNCT: [Op; 25] = operators([
     "^=", "%=", "<<", ">>",
 ]);
 
+static KEYWORDS: Keywords = Keywords::new(&[
+    "abstract",
+    "assert",
+    "boolean",
+    "break",
+    "byte",
+    "case",
+    "catch",
+    "char",
+    "class",
+    "const",
+    "continue",
+    "default",
+    "do",
+    "double",
+    "else",
+    "enum",
+    "extends",
+    "final",
+    "finally",
+    "float",
+    "for",
+    "goto",
+    "if",
+    "implements",
+    "import",
+    "instanceof",
+    "int",
+    "interface",
+    "long",
+    "native",
+    "new",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "short",
+    "static",
+    "strictfp",
+    "super",
+    "switch",
+    "synchronized",
+    "this",
+    "throw",
+    "throws",
+    "transient",
+    "try",
+    "void",
+    "volatile",
+    "while",
+    "true",
+    "false",
+    "null",
+]);
+
 fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "abstract"
-            | "assert"
-            | "boolean"
-            | "break"
-            | "byte"
-            | "case"
-            | "catch"
-            | "char"
-            | "class"
-            | "const"
-            | "continue"
-            | "default"
-            | "do"
-            | "double"
-            | "else"
-            | "enum"
-            | "extends"
-            | "final"
-            | "finally"
-            | "float"
-            | "for"
-            | "goto"
-            | "if"
-            | "implements"
-            | "import"
-            | "instanceof"
-            | "int"
-            | "interface"
-            | "long"
-            | "native"
-            | "new"
-            | "package"
-            | "private"
-            | "protected"
-            | "public"
-            | "return"
-            | "short"
-            | "static"
-            | "strictfp"
-            | "super"
-            | "switch"
-            | "synchronized"
-            | "this"
-            | "throw"
-            | "throws"
-            | "transient"
-            | "try"
-            | "void"
-            | "volatile"
-            | "while"
-            | "true"
-            | "false"
-            | "null"
-    )
+    KEYWORDS.contains(t.as_bytes())
 }
 
 fn is_primitive(t: &str) -> bool {
-    matches!(t, "int" | "long" | "boolean" | "byte" | "char" | "short" | "float" | "double")
+    matches!(t.as_bytes(), b"int" | b"long" | b"boolean" | b"byte" | b"char" | b"short" | b"float" | b"double")
 }
 
 const MODIFIERS: &[&str] = &[
@@ -116,17 +117,17 @@ const MODIFIERS: &[&str] = &[
 ];
 
 fn binary_precedence(t: &str) -> Option<u8> {
-    Some(match t {
-        "||" => 1,
-        "&&" => 2,
-        "|" => 3,
-        "^" => 4,
-        "&" => 5,
-        "==" | "!=" => 6,
-        "<" | ">" | "<=" | ">=" | "instanceof" => 7,
-        "<<" | ">>" | ">>>" => 8,
-        "+" | "-" => 9,
-        "*" | "/" | "%" => 10,
+    Some(match t.as_bytes() {
+        b"||" => 1,
+        b"&&" => 2,
+        b"|" => 3,
+        b"^" => 4,
+        b"&" => 5,
+        b"==" | b"!=" => 6,
+        b"<" | b">" | b"<=" | b">=" | b"instanceof" => 7,
+        b"<<" | b">>" | b">>>" => 8,
+        b"+" | b"-" => 9,
+        b"*" | b"/" | b"%" => 10,
         _ => return None,
     })
 }
@@ -134,11 +135,13 @@ fn binary_precedence(t: &str) -> Option<u8> {
 impl<'a> Java<'a> {
     common_methods!();
 
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        let keyword = kind == Tk::Word && KEYWORDS.contains(&self.c.src.as_bytes()[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
+    #[inline(always)]
     fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
@@ -446,7 +449,17 @@ impl<'a> Java<'a> {
                     } else if self.at_any(&["open", "module"]) && matches!(self.peek().1.kind, Tk::Word) && self.module_follows() {
                         module = Some(self.module(s, m)?);
                     } else {
-                        self.member(s, m, "").map(|t| types.push(t))?;
+                        if self.at("{") || (self.at("static") && self.peek().0 == "{") {
+                            return self.fail("Initializers are not allowed here");
+                        }
+                        let t = self.member(s, m, "")?;
+                        if package.is_some() && matches!(self.c.ast.kind(t), K::MethodDeclaration | K::FieldDeclaration) {
+                            self.report(
+                                Span::new(s, self.c.prev_end),
+                                "Only a file without a package can have methods and fields outside a class",
+                            );
+                        }
+                        types.push(t);
                     }
                     Ok(())
                 })
@@ -503,8 +516,8 @@ impl<'a> Java<'a> {
             let ds = self.start();
             let word = self.text();
             self.name()?;
-            v.push(match word {
-                "requires" => {
+            v.push(match word.as_bytes() {
+                b"requires" => {
                     let is_static = self.eat("static");
                     let mut transitive = self.at("transitive") && self.peek().0 != ";" && self.peek().0 != ".";
                     if transitive {
@@ -515,7 +528,7 @@ impl<'a> Java<'a> {
                     let name = self.qualified()?;
                     node!(self, RequiresDirective, ds, { static: is_static, transitive: transitive, name: name })
                 }
-                "exports" | "opens" => {
+                b"exports" | b"opens" => {
                     let name = self.qualified()?;
                     let to = if self.eat("to") { self.comma(Self::qualified)? } else { Vec::new() };
                     if word == "exports" {
@@ -524,11 +537,11 @@ impl<'a> Java<'a> {
                         node!(self, OpensDirective, ds, { name: name, to: to })
                     }
                 }
-                "uses" => {
+                b"uses" => {
                     let name = self.qualified()?;
                     node!(self, UsesDirective, ds, { name: name })
                 }
-                "provides" => {
+                b"provides" => {
                     let name = self.qualified()?;
                     self.expect("with")?;
                     let with = self.comma(Self::qualified)?;
@@ -616,6 +629,9 @@ impl<'a> Java<'a> {
                     if !p.eat(",") {
                         break;
                     }
+                    if p.at(")") {
+                        return p.unexpected();
+                    }
                 }
                 p.expect(")")?;
                 args = Some(v);
@@ -687,8 +703,8 @@ impl<'a> Java<'a> {
         }
         let tp = self.type_params()?;
         let sealed = self.has(&m, &["sealed"]);
-        Ok(match word {
-            "class" => {
+        Ok(match word.as_bytes() {
+            b"class" => {
                 let sup = if self.eat("extends") { Some(self.ty()?) } else { None };
                 let ifs = if self.eat("implements") { self.comma(Self::ty)? } else { Vec::new() };
                 let permits = self.permits(sealed)?;
@@ -696,14 +712,17 @@ impl<'a> Java<'a> {
                 node!(self, ClassDeclaration, s, {
                     modifiers: m, name: name, typeParameters: tp, superclass: sup, interfaces: ifs, permits: permits, body: body })
             }
-            "interface" => {
+            b"interface" => {
                 let ext = if self.eat("extends") { self.comma(Self::ty)? } else { Vec::new() };
                 let permits = self.permits(sealed)?;
                 let body = self.class_body("", Body::Interface)?;
                 node!(self, InterfaceDeclaration, s, {
                     modifiers: m, name: name, typeParameters: tp, extends: ext, permits: permits, body: body })
             }
-            "record" => {
+            b"record" => {
+                if self.has(&m, &["sealed", "non-sealed"]) {
+                    return self.fail("Only classes and interfaces can be `sealed` or `non-sealed`");
+                }
                 self.expect("(")?;
                 let params = self.params(false)?;
                 for p in &params {
@@ -937,7 +956,8 @@ impl<'a> Java<'a> {
             if m.iter().any(|m| self.c.ast.kind(*m) == K::Modifier) && !self.has(&m, &["final"]) {
                 return self.fail("Parameters can only be `final`");
             }
-            if self.at("var") {
+            let var = self.at("var");
+            if var {
                 if !lambda {
                     return self.fail("`var` is only allowed for local variables");
                 }
@@ -966,6 +986,9 @@ impl<'a> Java<'a> {
             } else {
                 let name = if lambda { self.binding()? } else { self.name()? };
                 let dims = self.dims()?;
+                if var && (varargs || dims.is_some()) {
+                    return self.fail("`var` cannot be an array");
+                }
                 if varargs && (dims.is_some() || self.at(",")) {
                     return self.fail("A `...` parameter must come last, without `[]`");
                 }
@@ -1090,11 +1113,16 @@ impl<'a> Java<'a> {
             let t = node!(self, ClassType, s, {
                 scope: Opt(scope), annotations: Opt(annotations), name: name,
                 typeArguments: match args { Some(a) => crate::ast::IntoRaw::into_raw(a, &mut self.c.ast), None => Raw::Skip } });
+            let diamond =
+                diamond && self.c.slice(s, self.c.prev_end).ends_with('>') && self.c.ast.raw_list(t, name!("typeArguments")).is_empty();
             if !self.at(".")
                 || !matches!(self.peek().1.kind, Tk::Word | Tk::Special) && self.peek().0 != "@"
                 || matches!(self.peek().0, "class" | "this" | "super" | "new")
             {
                 return Ok(t);
+            }
+            if diamond {
+                return self.fail("Only the last name can have a `<>`");
             }
             self.bump();
             annotations = self.annotations()?;
@@ -1143,6 +1171,9 @@ impl<'a> Java<'a> {
             let mark = self.c.mark();
             let m = self.modifiers()?;
             if self.at_type_decl() {
+                if self.has(&m, &["static", "sealed", "non-sealed"]) {
+                    return self.fail("Local types cannot be `static` or `sealed`");
+                }
                 return self.type_decl(s, m);
             }
             if !m.is_empty() {
@@ -1211,26 +1242,26 @@ impl<'a> Java<'a> {
 
     fn statement_inner(&mut self) -> R<NodeId> {
         let s = self.start();
-        match self.text() {
-            "{" => return self.block(),
-            ";" => {
+        match self.bytes() {
+            b"{" => return self.block(),
+            b";" => {
                 self.bump();
                 return Ok(node!(self, EmptyStatement, s, {}));
             }
-            "if" => {
+            b"if" => {
                 self.bump();
                 let test = self.paren_expr()?;
                 let cons = self.statement()?;
                 let alt = if self.eat("else") { Some(self.statement()?) } else { None };
                 return Ok(node!(self, IfStatement, s, { test: test, consequent: cons, alternate: alt }));
             }
-            "while" => {
+            b"while" => {
                 self.bump();
                 let test = self.paren_expr()?;
                 let body = self.statement()?;
                 return Ok(node!(self, WhileStatement, s, { test: test, body: body }));
             }
-            "do" => {
+            b"do" => {
                 self.bump();
                 let body = self.statement()?;
                 self.expect("while")?;
@@ -1238,20 +1269,20 @@ impl<'a> Java<'a> {
                 self.expect(";")?;
                 return Ok(node!(self, DoWhileStatement, s, { body: body, test: test }));
             }
-            "for" => return self.for_statement(),
-            "return" => {
+            b"for" => return self.for_statement(),
+            b"return" => {
                 self.bump();
                 let v = if self.at(";") { None } else { Some(self.expr()?) };
                 self.expect(";")?;
                 return Ok(node!(self, ReturnStatement, s, { argument: v }));
             }
-            "throw" => {
+            b"throw" => {
                 self.bump();
                 let v = self.expr()?;
                 self.expect(";")?;
                 return Ok(node!(self, ThrowStatement, s, { argument: v }));
             }
-            "break" | "continue" => {
+            b"break" | b"continue" => {
                 let brk = self.at("break");
                 self.bump();
                 let label = if self.at(";") { None } else { Some(self.name()?) };
@@ -1262,32 +1293,32 @@ impl<'a> Java<'a> {
                     node!(self, ContinueStatement, s, { label: label })
                 });
             }
-            "yield" if !matches!(self.peek().0, "=" | "." | "[" | "+=" | "-=" | "::" | ":" | "->") => {
+            b"yield" if !matches!(self.peek().0, "=" | "." | "[" | "+=" | "-=" | "::" | ":" | "->") => {
                 self.bump();
                 let v = self.expr()?;
                 self.expect(";")?;
                 return Ok(node!(self, YieldStatement, s, { argument: v }));
             }
-            "assert" => {
+            b"assert" => {
                 self.bump();
                 let test = self.expr()?;
                 let msg = if self.eat(":") { Some(self.expr()?) } else { None };
                 self.expect(";")?;
                 return Ok(node!(self, AssertStatement, s, { test: test, message: msg }));
             }
-            "synchronized" => {
+            b"synchronized" => {
                 self.bump();
                 let lock = self.paren_expr()?;
                 let body = self.block()?;
                 return Ok(node!(self, SynchronizedStatement, s, { lock: lock, body: body }));
             }
-            "try" => return self.try_statement(),
-            "switch" => {
+            b"try" => return self.try_statement(),
+            b"switch" => {
                 let e = self.switch(true)?;
                 // `switch (x) {...}.foo()` cannot start a statement, so this is complete.
                 return Ok(e);
             }
-            "else" | "case" | "catch" | "finally" => return self.unexpected(),
+            b"else" | b"case" | b"catch" | b"finally" => return self.unexpected(),
             _ => {}
         }
         if self.is_name() && self.peek().0 == ":" {
@@ -1366,7 +1397,15 @@ impl<'a> Java<'a> {
                 let rs = self.start();
                 let m = self.modifiers()?;
                 resources.push(if !m.is_empty() || self.is_local_var() {
-                    self.local_var(rs, m)?
+                    let d = self.local_var(rs, m)?;
+                    let list = self.c.ast.raw_list(d, name!("declarators"));
+                    if list.len() != 1 || self.c.ast.raw_node(list[0], name!("init")).is_none() {
+                        return Err(Box::new(Diagnostic {
+                            message: "A resource is one variable with a value".into(),
+                            span: self.c.ast.span(d),
+                        }));
+                    }
+                    d
                 } else {
                     let e = self.expr()?;
                     if !matches!(self.c.ast.kind(e), K::Identifier | K::FieldAccess | K::ThisExpression) {
@@ -1391,6 +1430,9 @@ impl<'a> Java<'a> {
             self.expect("(")?;
             let ps = self.start();
             let m = self.modifiers()?;
+            if self.at("var") {
+                return self.fail("`var` cannot be the type of an exception");
+            }
             let ts = self.start();
             let mut ty = self.ty()?;
             if self.at("|") {
@@ -1480,7 +1522,7 @@ impl<'a> Java<'a> {
             return Ok(node!(self, DefaultLabel, s, {}));
         }
         if self.at_any(&["final", "@"]) || self.is_pattern() {
-            self.pattern()
+            self.whole_pattern()
         } else {
             self.ternary()
         }
@@ -1495,6 +1537,18 @@ impl<'a> Java<'a> {
             p.ty()?;
             Ok(p.at("(") || (p.is_name() && !(p.at("when") && !matches!(p.peek().0, "->" | ":" | "," | ")" | "&&" | "when"))))
         })
+    }
+
+    /// A pattern that is not part of another one, so its type cannot be left to `var`.
+    fn whole_pattern(&mut self) -> R<NodeId> {
+        let s = self.start();
+        let p = self.pattern()?;
+        if let Some(ty) = self.c.ast.raw_node(p, name!("varType")) {
+            if self.c.slice_of(ty) == "var" {
+                self.report(Span::new(s, self.c.prev_end), "`var` is only allowed inside a record pattern");
+            }
+        }
+        Ok(p)
     }
 
     fn pattern(&mut self) -> R<NodeId> {
@@ -1523,6 +1577,10 @@ impl<'a> Java<'a> {
             let s = p.start();
             let left = p.ternary()?;
             if p.is(Tk::Punct) {
+                // Checked first, as most expressions end here.
+                if p.bytes().last() != Some(&b'=') {
+                    return Ok(left);
+                }
                 let ops = ["=", "+=", "-=", "*=", "/=", "&=", "|=", "^=", "%=", "<<=", ">>=", ">>>="];
                 if let Some(op) = ops.iter().find(|o| p.at(o)) {
                     if !matches!(p.c.ast.kind(left), K::Identifier | K::FieldAccess | K::ArrayAccess) {
@@ -1558,11 +1616,11 @@ impl<'a> Java<'a> {
             let is = self.looks_like(|p| {
                 let mut depth = 0;
                 loop {
-                    match p.text() {
-                        "(" => depth += 1,
-                        ")" => depth -= 1,
+                    match p.bytes() {
+                        b"(" => depth += 1,
+                        b")" => depth -= 1,
                         // Parameter lists never contain these outside annotations.
-                        ";" | "{" | "->" | "::" | "\"" => return Ok(false),
+                        b";" | b"{" | b"->" | b"::" | b"\"" => return Ok(false),
                         _ if p.is(Tk::Eof) => return Ok(false),
                         _ => {}
                     }
@@ -1619,7 +1677,7 @@ impl<'a> Java<'a> {
                 break;
             }
             if self.eat("instanceof") {
-                let right = if self.at_any(&["final", "@"]) || self.is_pattern() { self.pattern()? } else { self.ty()? };
+                let right = if self.at_any(&["final", "@"]) || self.is_pattern() { self.whole_pattern()? } else { self.ty()? };
                 left = node!(self, InstanceOfExpression, s, { expression: left, pattern: right });
                 continue;
             }
@@ -1637,18 +1695,18 @@ impl<'a> Java<'a> {
     fn unary_inner(&mut self) -> R<NodeId> {
         let s = self.start();
         if self.is(Tk::Punct) {
-            match self.text() {
-                "+" | "-" | "!" | "~" => {
+            match self.bytes() {
+                b"+" | b"-" | b"!" | b"~" => {
                     let t = self.bump();
                     let e = self.unary()?;
                     return Ok(node!(self, UnaryExpression, s, { operator: Span::new(t.start, t.end), argument: e }));
                 }
-                "++" | "--" => {
+                b"++" | b"--" => {
                     let t = self.bump();
                     let e = self.unary()?;
                     return Ok(node!(self, UpdateExpression, s, { operator: Span::new(t.start, t.end), prefix: true, argument: e }));
                 }
-                "(" => {
+                b"(" => {
                     if let Some(c) = self.cast()? {
                         return Ok(c);
                     }
@@ -1749,6 +1807,9 @@ impl<'a> Java<'a> {
                 self.c.reset(base);
                 e = self.ty()?;
                 if self.eat(".") {
+                    if self.c.slice_of(e).contains('<') {
+                        return self.fail("A class literal cannot have type arguments");
+                    }
                     self.expect("class")?;
                     e = node!(self, ClassLiteral, s, { target: e });
                 }
@@ -1785,6 +1846,9 @@ impl<'a> Java<'a> {
                         let args = self.args()?;
                         e = node!(self, MethodInvocation, s, { object: e, name: "super", arguments: args });
                     } else {
+                        if !self.at_any(&[".", "::"]) {
+                            return self.fail(format!("Expected `.` but found {}", self.found()));
+                        }
                         e = node!(self, SuperExpression, s, { qualifier: e });
                     }
                 } else {
@@ -1846,6 +1910,16 @@ impl<'a> Java<'a> {
                 let e = e?;
                 self.expect(")")?;
                 return Ok(node!(self, ParenthesizedExpression, s, { expression: e }));
+            }
+            Tk::Punct if self.at("<") => {
+                // `<A>this(b)`
+                let ta = self.type_args()?;
+                let name = if self.at("this") { "this" } else { "super" };
+                self.expect(name)?;
+                let args = self.args()?;
+                return Ok(
+                    node!(self, MethodInvocation, s, { object: None::<NodeId>, typeArguments: Opt(ta), name: name, arguments: args }),
+                );
             }
             Tk::Punct if self.at("@") => {
                 // `@A Type::new` or `@A Type[]::new`.
@@ -1918,7 +1992,14 @@ impl<'a> Java<'a> {
         let ts = self.start();
         let annotations = self.annotations()?;
         let ty = self.scalar_type(ts, annotations, true)?;
+        if outer.is_some() && self.c.ast.raw(ty, name!("scope")).is_some() {
+            return self.fail("An inner class is created by its simple name");
+        }
         if self.at("[") || self.at("@") {
+            let diamond = matches!(self.c.ast.raw(ty, name!("typeArguments")), Some(Raw::List(_, 0)));
+            if diamond || outer.is_some() {
+                return self.fail("This cannot be the type of an array's elements");
+            }
             let (mut dims, mut extra) = (self.c.ast.list(), 0);
             loop {
                 let m = self.c.mark();
@@ -1941,6 +2022,9 @@ impl<'a> Java<'a> {
             }
             return Ok(node!(self, ArrayCreation, s, {
                 elementType: ty, dimensions: dims, extraDimensions: f64::from(extra), initializer: init }));
+        }
+        if self.c.ast.kind(ty) == K::PrimitiveType {
+            return self.fail(format!("Expected `[` but found {}", self.found()));
         }
         let args = self.args()?;
         let body = if self.at("{") { Some(self.class_body("", Body::Class)?) } else { None };
@@ -1968,6 +2052,16 @@ impl<'a> Java<'a> {
             let body = text.trim_end_matches(['f', 'd']);
             let v = if hex { hex_float(&text[2..]) } else { body.parse::<f64>().ok() };
             let Some(v) = v else { return bad(self) };
+            let digit = |c: Option<&u8>| c.is_some_and(|c| *c == b'_' || if hex { c.is_ascii_hexdigit() } else { c.is_ascii_digit() });
+            let source = self.c.slice(t.start, t.end).as_bytes();
+            if (1..source.len()).any(|i| source[i] == b'_' && !(digit(source.get(i - 1)) && digit(source.get(i + 1)))) {
+                return bad(self);
+            }
+            let zero = !body.split('e').next().unwrap_or("").bytes().any(|c| matches!(c, b'1'..=b'9'));
+            let stored = if is_f { body.parse::<f32>().map_or(v, f64::from) } else { v };
+            if !hex && (stored.is_infinite() || (stored == 0.0 && !zero)) {
+                return Err(Box::new(Diagnostic { message: "The number is too large or too small".into(), span: raw }));
+            }
             let kind = if is_f { "float" } else { "double" };
             return Ok(node!(self, Literal, t.start, { kind: kind, value: v, raw: raw }));
         }
@@ -2014,7 +2108,9 @@ fn hex_float(t: &str) -> Option<f64> {
         v = v * 16.0 + f64::from(c.to_digit(16)?);
     }
     let e: i32 = e.trim_end_matches(['f', 'd']).parse().ok()?;
-    Some(v * 2f64.powi(e.saturating_sub(4 * f.len() as i32)))
+    // In two steps, as the power itself can be too small for a number that is not.
+    let e = e.saturating_sub(4 * f.len() as i32);
+    Some(v * 2f64.powi(e / 2) * 2f64.powi(e - e / 2))
 }
 
 fn unescape(s: &str) -> String {

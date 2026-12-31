@@ -850,3 +850,137 @@ fn errors_in_guesses() {
         assert!(!r.diagnostics.is_empty() && r.diagnostics.iter().all(|d| !d.message.is_empty()), "{src}: {:?}", r.diagnostics);
     }
 }
+
+/// Found by comparing small snippets with `CPython`.
+#[test]
+fn python_rules() {
+    accept(
+        lang(Language::Python),
+        &[
+            "type A[T: int = 3, *U = *V, **P = [int]] = T\n",
+            "match x:\n  case +1 | -1 | 1 + 2j | -1.5 - 2J | 'a' 'b': pass\n  case {'a': 1, -1: 2, b.c: 3, **d,}: pass\n",
+            "class A((x for x in y)): pass\n",
+            "f'{a:{b:{c}}}' f'{(lambda x: 1)}' f'{a!r}'\n",
+            "x[(a := 1):2]; x[a := 1]\n",
+            "if a:\n\tb\n\tif c:\n\t    d\ne\n",
+            "try: pass\nexcept* A: pass\nexcept* B: pass\n",
+            "def f() -> (a, b): pass\n",
+        ],
+    );
+    reject(
+        lang(Language::Python),
+        &[
+            "def f(*, **k): pass\n",
+            "x[a:=1:2]\n",
+            "try: pass\nexcept*: pass\n",
+            "try: pass\nexcept* A: pass\nexcept B: pass\n",
+            "match x:\n  case {**a, 'b': 1}: pass\n",
+            "match x:\n  case {**_}: pass\n",
+            "match x:\n  case 1 as _: pass\n",
+            "match x:\n  case 1+2: pass\n",
+            "match x:\n  case 1j+2: pass\n",
+            "match x:\n  case -a: pass\n",
+            "match x:\n  case {a: 1}: pass\n",
+            "class A(x for x in y): pass\n",
+            "f'{a! r}'\n",
+            "f'{a:{b:{c:{d}}}}'\n",
+            "f'{lambda x: 1}'\n",
+            "1._1\n",
+            "def f() -> *a: pass\n",
+            "if a:\n\tb\n        c\n",
+            "async def f(): await await x\n",
+        ],
+    );
+}
+
+/// Found by comparing small snippets with `go/parser`.
+#[test]
+fn go_rules() {
+    accept(lang(Language::Go), &["package p\nfunc f(a ...int) (b []int)\n", "package p\nfunc f() {\nselect { case a, b := <-c: }\n}\n"]);
+    reject(lang(Language::Go), &["package p\nfunc f() (a ...int)\n", "package p\nfunc f() {\nselect { case a, b, c := <-d: }\n}\n"]);
+}
+
+/// Found by comparing small snippets with `javac`.
+#[test]
+fn java_rules() {
+    accept(
+        lang(Language::Java),
+        &[
+            "class A { A() { <B>this(); } A(int a) { <B>super(a); } }",
+            "class A { double a = 0x0.0000000000001P-1022, b = 4.9e-324, c = 1_0.0_1e1_0, d = 0e-999; float e = 1.4e-45f; }",
+            "class A { void m() { switch (a) { case A(var b) -> { } } try (var a = b; c) { } a = b.new C<>(); a = A.super.b(); a = (var b, var c) -> d; a = int[].class; } }",
+            "void main() { } int a;",
+        ],
+    );
+    reject(
+        lang(Language::Java),
+        &[
+            "class A { void m() { switch (a) { case var b -> { } } } }",
+            "class A { void m() { if (a instanceof var b) { } } }",
+            "class A { void m() { try { } catch (var a) { } } }",
+            "class A { void m() { try (A a) { } } }",
+            "class A { void m() { try (A a = b, c = d) { } } }",
+            "class A { void m() { a = new int(); } }",
+            "class A { void m() { a = new A<>[1]; } }",
+            "class A { void m() { a = b.new C.D(); } }",
+            "class A { void m() { a = b.new C[1]; } }",
+            "class A { void m() { a = new A<>.C(); } }",
+            "class A { void m() { a = (var b[]) -> d; } }",
+            "class A { void m() { a = (var... b) -> d; } }",
+            "class A { void m() { a = A<B>.class; } }",
+            "class A { void m() { a = A.super; } }",
+            "class A { void m() { static class B { } } }",
+            "class A { void m() { sealed class B { } } }",
+            "sealed record A() { }",
+            "class A { @X(b = 1,) int a; }",
+            "package a; void main() { }",
+            "{ }",
+            "class A { double a = 1_.5; }",
+            "class A { double a = 1._5; }",
+            "class A { double a = 1e400; }",
+            "class A { double a = 1e-400; }",
+            "class A { float a = 1e39f; }",
+        ],
+    );
+}
+
+/// Found by comparing small snippets with `V8`.
+#[test]
+fn javascript_rules() {
+    accept(lang(Language::JavaScript), &["for (let of of b);", "for (let of = 1, a; ;);", "for (let of;;);", "(a?.b)`c`; '\\u{0041}'"]);
+    reject(lang(Language::JavaScript), &["for (let of b);", "a?.b`c`", "a?.b.c`d`", "'\\u{}'"]);
+}
+
+/// Syntax newer than ES2025, where `tsc` decides.
+#[test]
+fn newest_javascript() {
+    let ok = [
+        "import defer * as a from 'a'; import source b from 'b'; import source from from 'c'",
+        "import defer from 'a'; import source from 'b'; import defer, { c } from 'c'; import source, * as d from 'd'",
+        "import.defer('a'); import.source('b', {}); import.meta",
+        "for (await using a of b); for (await using a = b;;); for (await using of of b); for (await using;;);",
+        "async function f() { await using a = b, c = d; for await (await using e of f); }",
+        "switch (a) { case 1: { using b = c } }",
+    ];
+    let bad = [
+        "import defer a from 'a'",
+        "import defer { a } from 'a'",
+        "import defer * as a, b from 'a'",
+        "import source * as a from 'a'",
+        "import source a, { b } from 'a'",
+        "import.defer",
+        "import.defer()",
+        "new import.defer('a')",
+        "for (await using a in b);",
+        "for (await using a;;);",
+        "export using a = b",
+        "export await using a = b",
+        "switch (a) { case 1: using b = c }",
+        "class A { static { await using a = b } }",
+    ];
+    for language in [Language::JavaScript, Language::TypeScript] {
+        accept(lang(language), &ok);
+        reject(lang(language), &bad);
+    }
+    reject(lang(Language::TypeScript), &["declare using a: 1"]);
+}

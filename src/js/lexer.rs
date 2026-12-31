@@ -20,6 +20,7 @@ fn line_break(s: &str) -> Option<usize> {
 }
 
 impl<'a> Js<'a> {
+    #[inline(always)]
     pub(super) fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
@@ -111,6 +112,7 @@ impl<'a> Js<'a> {
         self.c.comment(s, false);
     }
 
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
         let keyword = kind == Tk::Word && is_reserved(&self.c.src[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
@@ -420,6 +422,7 @@ pub(super) fn cook(s: &str, template: bool) -> Option<String> {
                 'u' => {
                     let mut v = 0u32;
                     if it.next_if_eq(&'{').is_some() {
+                        it.peek().filter(|c| c.is_ascii_hexdigit())?;
                         loop {
                             match it.next()? {
                                 '}' => break,

@@ -22,7 +22,7 @@ pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core
     if p.c.rest().starts_with("#!") && !p.c.rest()[2..].trim_start().starts_with('[') {
         p.c.eat_line();
     }
-    p.c.tok = p.lex();
+    p.advance();
     let attrs = p.inner_attrs().unwrap_or_else(|e| {
         p.recover(e);
         Vec::new()
@@ -39,72 +39,28 @@ const PUNCT: [Op; 24] = operators([
     "<<", ">>",
 ]);
 
+static KEYWORDS: Keywords = Keywords::new(&[
+    "as", "async", "await", "break", "const", "continue", "crate", "dyn", "else", "enum", "extern", "false", "fn", "for", "if", "impl",
+    "in", "let", "loop", "match", "mod", "move", "mut", "pub", "ref", "return", "self", "Self", "static", "struct", "super", "trait",
+    "true", "type", "unsafe", "use", "where", "while", "abstract", "become", "box", "do", "final", "macro", "override", "priv", "typeof",
+    "unsized", "virtual", "yield",
+]);
+
 fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "as" | "async"
-            | "await"
-            | "break"
-            | "const"
-            | "continue"
-            | "crate"
-            | "dyn"
-            | "else"
-            | "enum"
-            | "extern"
-            | "false"
-            | "fn"
-            | "for"
-            | "if"
-            | "impl"
-            | "in"
-            | "let"
-            | "loop"
-            | "match"
-            | "mod"
-            | "move"
-            | "mut"
-            | "pub"
-            | "ref"
-            | "return"
-            | "self"
-            | "Self"
-            | "static"
-            | "struct"
-            | "super"
-            | "trait"
-            | "true"
-            | "type"
-            | "unsafe"
-            | "use"
-            | "where"
-            | "while"
-            | "abstract"
-            | "become"
-            | "box"
-            | "do"
-            | "final"
-            | "macro"
-            | "override"
-            | "priv"
-            | "typeof"
-            | "unsized"
-            | "virtual"
-            | "yield"
-    )
+    KEYWORDS.contains(t.as_bytes())
 }
 
 fn binary_precedence(t: &str) -> Option<u8> {
-    Some(match t {
-        "||" => 3,
-        "&&" => 4,
-        "==" | "!=" | "<" | ">" | "<=" | ">=" => 5,
-        "|" => 6,
-        "^" => 7,
-        "&" => 8,
-        "<<" | ">>" => 9,
-        "+" | "-" => 10,
-        "*" | "/" | "%" => 11,
+    Some(match t.as_bytes() {
+        b"||" => 3,
+        b"&&" => 4,
+        b"==" | b"!=" | b"<" | b">" | b"<=" | b">=" => 5,
+        b"|" => 6,
+        b"^" => 7,
+        b"&" => 8,
+        b"<<" | b">>" => 9,
+        b"+" | b"-" => 10,
+        b"*" | b"/" | b"%" => 11,
         _ => return None,
     })
 }
@@ -128,8 +84,9 @@ impl<'a> Rs<'a> {
 
     // ---- lexer -----------------------------------------------------------------
 
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        let keyword = kind == Tk::Word && KEYWORDS.contains(&self.c.src.as_bytes()[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
@@ -138,10 +95,15 @@ impl<'a> Rs<'a> {
         self.token(Tk::Bad, s, false)
     }
 
+    #[inline(always)]
     fn lex(&mut self) -> Token {
         loop {
             match self.c.byte(0) {
-                b' ' | b'\t' | b'\r' | b'\n' | 0x0b | 0x0c => self.c.pos += 1,
+                b' ' | b'\t' => self.c.eat_spaces(),
+                b'\r' | b'\n' | 0x0b | 0x0c => {
+                    self.c.pos += 1;
+                    self.c.eat_spaces();
+                }
                 b'/' if self.c.byte(1) == b'/' => {
                     let s = self.c.pos;
                     self.c.eat_line();
@@ -381,7 +343,11 @@ impl<'a> Rs<'a> {
 
     /// Like `at`, but also splits a longer operator such as `>>` or `&&`.
     fn at_split(&mut self, s: &str) -> bool {
-        if self.is(Tk::Punct) && self.text().len() > s.len() && self.text().starts_with(s) && matches!(s, "<" | ">" | "&" | "|") {
+        if self.is(Tk::Punct)
+            && self.text().len() > s.len()
+            && self.text().starts_with(s)
+            && matches!(s.as_bytes(), b"<" | b">" | b"&" | b"|")
+        {
             self.split(s.len() as u32);
         }
         self.at(s)
@@ -430,10 +396,10 @@ impl<'a> Rs<'a> {
     /// A balanced token tree; returns the text between its delimiters.
     fn token_tree(&mut self) -> R<(Span, &'static str)> {
         let open = self.start();
-        let delim = match self.text() {
-            "(" => "()",
-            "[" => "[]",
-            "{" => "{}",
+        let delim = match self.bytes() {
+            b"(" => "()",
+            b"[" => "[]",
+            b"{" => "{}",
             _ => return self.fail(format!("Expected `(`, `[` or `{{` but found {}", self.found())),
         };
         let mut stack = Vec::new();
@@ -844,8 +810,8 @@ impl<'a> Rs<'a> {
             let elem = self.ty_no_bounds()?;
             return Ok(node!(self, TypeReference, s, { lifetime: Opt(lt), mutable: m, elem: elem }));
         }
-        match self.text() {
-            "(" => {
+        match self.bytes() {
+            b"(" => {
                 self.bump();
                 let mut comma = false;
                 let mut v = self.c.ast.list();
@@ -863,7 +829,7 @@ impl<'a> Rs<'a> {
                 }
                 return Ok(node!(self, TypeTuple, s, { elems: v }));
             }
-            "[" => {
+            b"[" => {
                 self.bump();
                 let elem = self.ty()?;
                 if self.eat(";") {
@@ -874,7 +840,7 @@ impl<'a> Rs<'a> {
                 self.expect("]")?;
                 return Ok(node!(self, TypeSlice, s, { elem: elem }));
             }
-            "*" => {
+            b"*" => {
                 self.bump();
                 let m = self.eat("mut");
                 if !m {
@@ -883,26 +849,26 @@ impl<'a> Rs<'a> {
                 let elem = self.ty_no_bounds()?;
                 return Ok(node!(self, TypePtr, s, { mutable: m, elem: elem }));
             }
-            "!" => {
+            b"!" => {
                 self.bump();
                 return Ok(node!(self, TypeNever, s, {}));
             }
-            "_" => {
+            b"_" => {
                 self.bump();
                 return Ok(node!(self, TypeInfer, s, {}));
             }
-            "impl" => {
+            b"impl" => {
                 self.bump();
                 let b = if plus { self.bounds()? } else { vec![self.bound()?] };
                 return Ok(node!(self, TypeImplTrait, s, { bounds: b }));
             }
-            "dyn" => {
+            b"dyn" => {
                 self.bump();
                 let b = if plus { self.bounds()? } else { vec![self.bound()?] };
                 return Ok(node!(self, TypeTraitObject, s, { dyn: true, bounds: b }));
             }
-            "fn" | "unsafe" | "extern" => return self.bare_fn(s, Vec::new()),
-            "for" => {
+            b"fn" | b"unsafe" | b"extern" => return self.bare_fn(s, Vec::new()),
+            b"for" => {
                 let m = self.c.mark();
                 let lts = self.for_lifetimes()?;
                 if self.at_any(&["fn", "unsafe", "extern"]) {
@@ -1039,16 +1005,16 @@ impl<'a> Rs<'a> {
                 false
             };
         }
-        match self.text() {
-            "pub" | "mod" | "use" | "fn" | "struct" | "enum" | "trait" | "impl" | "type" => true,
-            "const" => {
+        match self.bytes() {
+            b"pub" | b"mod" | b"use" | b"fn" | b"struct" | b"enum" | b"trait" | b"impl" | b"type" => true,
+            b"const" => {
                 !matches!(self.peek().0, "{" | "|" | "||" | "move" | "static") && !(self.peek().0 == "async" && self.closure_follows())
             }
-            "static" => !matches!(self.peek().0, "|" | "||" | "move" | "async"),
-            "unsafe" => self.peek().0 != "{",
-            "async" => matches!(self.peek().0, "fn" | "unsafe" | "extern"),
-            "extern" => true,
-            "union" | "auto" | "safe" | "default" | "final" | "macro" | "macro_rules" => {
+            b"static" => !matches!(self.peek().0, "|" | "||" | "move" | "async"),
+            b"unsafe" => self.peek().0 != "{",
+            b"async" => matches!(self.peek().0, "fn" | "unsafe" | "extern"),
+            b"extern" => true,
+            b"union" | b"auto" | b"safe" | b"default" | b"final" | b"macro" | b"macro_rules" => {
                 let w = self.text();
                 let (n, t) = self.peek();
                 match w {
@@ -1116,19 +1082,19 @@ impl<'a> Rs<'a> {
                 _ => self.c.reset(m),
             }
         }
-        match self.text() {
-            "mod" => return self.item_mod(s, attrs, vis, false),
-            "unsafe" if self.peek().0 == "mod" => {
+        match self.bytes() {
+            b"mod" => return self.item_mod(s, attrs, vis, false),
+            b"unsafe" if self.peek().0 == "mod" => {
                 self.bump();
                 return self.item_mod(s, attrs, vis, true);
             }
-            "use" => {
+            b"use" => {
                 self.bump();
                 let tree = self.use_tree()?;
                 self.expect(";")?;
                 return Ok(node!(self, ItemUse, s, { attrs: attrs, vis: vis, tree: tree }));
             }
-            "extern" if self.peek().0 == "crate" => {
+            b"extern" if self.peek().0 == "crate" => {
                 self.bump();
                 self.bump();
                 let t = self.c.tok;
@@ -1139,10 +1105,10 @@ impl<'a> Rs<'a> {
                 self.expect(";")?;
                 return Ok(node!(self, ItemExternCrate, s, { attrs: attrs, vis: vis, name: Span::new(t.start, t.end), rename: rename }));
             }
-            "struct" | "union" if self.peek().0 != "!" => return self.item_struct(s, attrs, vis),
-            "enum" => return self.item_enum(s, attrs, vis),
-            "type" => return self.item_type(s, attrs, vis, q.default),
-            "macro_rules" => {
+            b"struct" | b"union" if self.peek().0 != "!" => return self.item_struct(s, attrs, vis),
+            b"enum" => return self.item_enum(s, attrs, vis),
+            b"type" => return self.item_type(s, attrs, vis, q.default),
+            b"macro_rules" => {
                 let ms = self.start();
                 let path = self.path(true)?;
                 self.expect("!")?;
@@ -1154,15 +1120,15 @@ impl<'a> Rs<'a> {
                 let mac = node!(self, Macro, ms, { path: path, delimiter: delim, tokens: tokens });
                 return Ok(node!(self, ItemMacro, s, { attrs: attrs, name: name, mac: mac }));
             }
-            "macro" => {
+            b"macro" => {
                 self.bump();
                 let name = self.name()?;
                 let args = if self.at("(") { Some(self.token_tree()?.0) } else { None };
                 let body = self.token_tree()?.0;
                 return Ok(node!(self, ItemMacro2, s, { attrs: attrs, vis: vis, name: name, args: args, body: body }));
             }
-            "static" => return self.item_static(s, attrs, vis, false, false),
-            "const" if !matches!(self.peek().0, "fn" | "unsafe" | "async" | "extern" | "trait" | "impl" | "safe") => {
+            b"static" => return self.item_static(s, attrs, vis, false, false),
+            b"const" if !matches!(self.peek().0, "fn" | "unsafe" | "async" | "extern" | "trait" | "impl" | "safe") => {
                 self.bump();
                 let name = self.name_or_underscore()?;
                 let generics = self.generics()?;
@@ -1183,10 +1149,10 @@ impl<'a> Rs<'a> {
             q.safe = true;
         }
         q.is_unsafe = self.eat("unsafe");
-        match self.text() {
-            "static" => return self.item_static(s, attrs, vis, q.is_unsafe, q.safe),
-            "auto" | "trait" => return self.item_trait(s, attrs, vis, q),
-            "impl" => return self.item_impl(s, attrs, vis, q),
+        match self.bytes() {
+            b"static" => return self.item_static(s, attrs, vis, q.is_unsafe, q.safe),
+            b"auto" | b"trait" => return self.item_trait(s, attrs, vis, q),
+            b"impl" => return self.item_impl(s, attrs, vis, q),
             _ => {}
         }
         if self.at("extern") {
@@ -1528,12 +1494,12 @@ impl<'a> Rs<'a> {
             let p = self.pattern_no_or()?;
             return Ok(node!(self, PatReference, s, { mutable: m, pat: p }));
         }
-        match self.text() {
-            "_" => {
+        match self.bytes() {
+            b"_" => {
                 self.bump();
                 return Ok(node!(self, PatWild, s, {}));
             }
-            ".." => {
+            b".." => {
                 self.bump();
                 if self.at_range_end() {
                     let hi = self.range_bound()?;
@@ -1541,12 +1507,12 @@ impl<'a> Rs<'a> {
                 }
                 return Ok(node!(self, PatRest, s, {}));
             }
-            "..=" => {
+            b"..=" => {
                 self.bump();
                 let hi = self.range_bound()?;
                 return Ok(node!(self, PatRange, s, { lower: None::<NodeId>, limits: "..=", upper: hi }));
             }
-            "(" => {
+            b"(" => {
                 self.bump();
                 let (mut v, mut comma) = (self.c.ast.list(), false);
                 while !self.at(")") {
@@ -1562,17 +1528,17 @@ impl<'a> Rs<'a> {
                 }
                 return Ok(node!(self, PatTuple, s, { elems: v }));
             }
-            "[" => {
+            b"[" => {
                 self.bump();
                 let v = self.list("]", Self::pattern)?;
                 return Ok(node!(self, PatSlice, s, { elems: v }));
             }
-            "box" => {
+            b"box" => {
                 self.bump();
                 let p = self.pattern_no_or()?;
                 return Ok(node!(self, PatBox, s, { pat: p }));
             }
-            "ref" | "mut" => return self.binding(),
+            b"ref" | b"mut" => return self.binding(),
             _ => {}
         }
         if self.is_name() && !matches!(self.peek().0, "::" | "(" | "{" | "!" | ".." | "..=" | "...") {
@@ -1829,7 +1795,7 @@ impl<'a> Rs<'a> {
                 if prec == 5 && binary_precedence(self.text()) == Some(5) && self.is(Tk::Punct) {
                     return self.fail("Comparison operators cannot be chained");
                 }
-            } else if matches!(t, ".." | "..=" | "...") && min < 2 {
+            } else if matches!(t.as_bytes(), b".." | b"..=" | b"...") && min < 2 {
                 let limits = if t == ".." { ".." } else { "..=" };
                 self.bump();
                 let hi = if self.starts_expr() { Some(self.operand(2)?) } else { None };
@@ -1841,7 +1807,7 @@ impl<'a> Rs<'a> {
                 self.bump();
                 let right = self.operand(0)?;
                 left = node!(self, ExprAssign, s, { left: left, right: right });
-            } else if min < 1 && t.len() > 1 && t.ends_with('=') && !matches!(t, "==" | "!=" | "<=" | ">=" | "..=") {
+            } else if min < 1 && t.len() > 1 && t.ends_with('=') && !matches!(t.as_bytes(), b"==" | b"!=" | b"<=" | b">=" | b"..=") {
                 let op = self.bump();
                 let right = self.operand(0)?;
                 left = node!(self, ExprAssignOp, s, { left: left, op: Span::new(op.start, op.end), right: right });
@@ -1863,9 +1829,9 @@ impl<'a> Rs<'a> {
     fn starts_expr(&mut self) -> bool {
         match self.c.tok.kind {
             Tk::Eof => false,
-            Tk::Punct => match self.text() {
-                "{" => !self.no_struct,
-                "(" | "[" | "&" | "&&" | "*" | "-" | "!" | "|" | "||" | "::" | "<" | "<<" | "#" | ".." => true,
+            Tk::Punct => match self.bytes() {
+                b"{" => !self.no_struct,
+                b"(" | b"[" | b"&" | b"&&" | b"*" | b"-" | b"!" | b"|" | b"||" | b"::" | b"<" | b"<<" | b"#" | b".." => true,
                 _ => false,
             },
             Tk::Word => {
@@ -1926,23 +1892,23 @@ impl<'a> Rs<'a> {
     fn postfix(&mut self, s: u32, first: NodeId) -> R<NodeId> {
         let mut e = first;
         while self.is(Tk::Punct) {
-            match self.text() {
-                "?" => {
+            match self.bytes() {
+                b"?" => {
                     self.bump();
                     e = node!(self, ExprTry, s, { expr: e });
                 }
-                "(" => {
+                b"(" => {
                     self.bump();
                     let args = self.structs(true, |p| p.list(")", Self::expr))?;
                     e = node!(self, ExprCall, s, { func: e, args: args });
                 }
-                "[" => {
+                b"[" => {
                     self.bump();
                     let i = self.structs(true, Self::expr)?;
                     self.expect("]")?;
                     e = node!(self, ExprIndex, s, { expr: e, index: i });
                 }
-                "." => {
+                b"." => {
                     self.bump();
                     if self.is(Tk::Num) {
                         // `x.0.1` lexes as the float `0.1`.
@@ -1984,11 +1950,11 @@ impl<'a> Rs<'a> {
         if self.is(Tk::Lifetime) {
             return self.peek().0 == ":";
         }
-        match self.text() {
-            "{" | "if" | "match" | "loop" | "while" | "for" => !(self.at("for") && self.peek().0 == "<"),
-            "unsafe" | "const" => self.peek().0 == "{",
-            "try" => self.peek().0 == "{" && self.is(Tk::Word),
-            "async" => match self.peek().0 {
+        match self.bytes() {
+            b"{" | b"if" | b"match" | b"loop" | b"while" | b"for" => !(self.at("for") && self.peek().0 == "<"),
+            b"unsafe" | b"const" => self.peek().0 == "{",
+            b"try" => self.peek().0 == "{" && self.is(Tk::Word),
+            b"async" => match self.peek().0 {
                 "{" => true,
                 "move" => {
                     let m = self.c.mark();
@@ -2017,13 +1983,13 @@ impl<'a> Rs<'a> {
             self.expect(":")?;
         }
         let label = Opt(label);
-        match self.text() {
-            "{" => {
+        match self.bytes() {
+            b"{" => {
                 let b = self.block()?;
                 Ok(node!(self, ExprBlock, s, { label: label, block: b }))
             }
-            "if" => self.if_expr(),
-            "match" => {
+            b"if" => self.if_expr(),
+            b"match" => {
                 self.bump();
                 let e = self.structs(false, Self::expr)?;
                 self.expect("{")?;
@@ -2031,18 +1997,18 @@ impl<'a> Rs<'a> {
                 let arms = self.nest(|p| p.structs(true, Self::match_arms))?;
                 Ok(node!(self, ExprMatch, s, { attrs: Opt(attrs), expr: e, arms: arms }))
             }
-            "loop" => {
+            b"loop" => {
                 self.bump();
                 let b = self.block()?;
                 Ok(node!(self, ExprLoop, s, { label: label, body: b }))
             }
-            "while" => {
+            b"while" => {
                 self.bump();
                 let cond = self.structs(false, Self::expr)?;
                 let b = self.block()?;
                 Ok(node!(self, ExprWhile, s, { label: label, cond: cond, body: b }))
             }
-            "for" => {
+            b"for" => {
                 self.bump();
                 let pat = self.pattern()?;
                 self.expect("in")?;
@@ -2050,22 +2016,22 @@ impl<'a> Rs<'a> {
                 let b = self.block()?;
                 Ok(node!(self, ExprForLoop, s, { label: label, pat: pat, expr: e, body: b }))
             }
-            "unsafe" => {
+            b"unsafe" => {
                 self.bump();
                 let b = self.block()?;
                 Ok(node!(self, ExprUnsafe, s, { block: b }))
             }
-            "const" => {
+            b"const" => {
                 self.bump();
                 let b = self.block()?;
                 Ok(node!(self, ExprConst, s, { block: b }))
             }
-            "try" => {
+            b"try" => {
                 self.bump();
                 let b = self.block()?;
                 Ok(node!(self, ExprTryBlock, s, { block: b }))
             }
-            "async" => {
+            b"async" => {
                 self.bump();
                 let mv = self.eat("move");
                 let b = self.block()?;
@@ -2130,8 +2096,8 @@ impl<'a> Rs<'a> {
         }
         match self.c.tok.kind {
             Tk::Num | Tk::Str | Tk::Char => return self.literal(),
-            Tk::Punct => match self.text() {
-                "(" => {
+            Tk::Punct => match self.bytes() {
+                b"(" => {
                     self.bump();
                     return self.structs(true, |p| {
                         let (mut v, mut comma) = (p.c.ast.list(), false);
@@ -2149,7 +2115,7 @@ impl<'a> Rs<'a> {
                         Ok(node!(p, ExprTuple, s, { elems: v }))
                     });
                 }
-                "[" => {
+                b"[" => {
                     self.bump();
                     return self.structs(true, |p| {
                         if p.eat("]") {
@@ -2170,17 +2136,17 @@ impl<'a> Rs<'a> {
                         Ok(node!(p, ExprArray, s, { elems: v }))
                     });
                 }
-                "|" | "||" => return self.closure(),
+                b"|" | b"||" => return self.closure(),
                 _ => {}
             },
-            Tk::Word => match self.text() {
-                "true" | "false" => return self.literal(),
-                "_" => {
+            Tk::Word => match self.bytes() {
+                b"true" | b"false" => return self.literal(),
+                b"_" => {
                     self.bump();
                     return Ok(node!(self, ExprInfer, s, {}));
                 }
-                "move" | "static" | "async" | "for" | "const" => return self.closure(),
-                "let" => {
+                b"move" | b"static" | b"async" | b"for" | b"const" => return self.closure(),
+                b"let" => {
                     self.bump();
                     let pat = self.pattern()?;
                     self.expect("=")?;
@@ -2188,23 +2154,23 @@ impl<'a> Rs<'a> {
                     let e = self.structs(false, |p| p.operand(4))?;
                     return Ok(node!(self, ExprLet, s, { pat: pat, expr: e }));
                 }
-                "return" => {
+                b"return" => {
                     self.bump();
                     let e = if self.starts_expr() { Some(self.expr()?) } else { None };
                     return Ok(node!(self, ExprReturn, s, { expr: e }));
                 }
-                "yield" => {
+                b"yield" => {
                     self.bump();
                     let e = if self.starts_expr() { Some(self.expr()?) } else { None };
                     return Ok(node!(self, ExprYield, s, { expr: e }));
                 }
-                "break" => {
+                b"break" => {
                     self.bump();
                     let label = if self.is(Tk::Lifetime) && self.peek().0 != ":" { Some(self.lifetime()) } else { None };
                     let e = if self.starts_expr() { Some(self.expr()?) } else { None };
                     return Ok(node!(self, ExprBreak, s, { label: label, expr: e }));
                 }
-                "continue" => {
+                b"continue" => {
                     self.bump();
                     let label = if self.is(Tk::Lifetime) { Some(self.lifetime()) } else { None };
                     return Ok(node!(self, ExprContinue, s, { label: label }));
@@ -2408,7 +2374,10 @@ impl<'a> Rs<'a> {
 }
 
 fn is_int_suffix(s: &str) -> bool {
-    matches!(s, "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
+    matches!(
+        s.as_bytes(),
+        b"" | b"i8" | b"i16" | b"i32" | b"i64" | b"i128" | b"isize" | b"u8" | b"u16" | b"u32" | b"u64" | b"u128" | b"usize"
+    )
 }
 
 /// Whether the escapes of a string or character are valid, for macro arguments, which are not decoded.
