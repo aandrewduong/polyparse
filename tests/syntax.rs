@@ -187,7 +187,7 @@ fn typescript() {
         "interface A<T> extends B<T>, C.D { (x: a): b; new (y): z; m?<U>(p: U): void; readonly q: r; [k: string]: v; get g(): h; set g(v) }",
         "abstract class A<T> extends B<T> implements C, D { private readonly x?: number = 1; declare y; constructor(public a, protected override b?) { super() } abstract m(): void; static #p!: q; m2(): void; m2() {} }",
         "enum E { A, B = 1 << 2, 'c' } declare const enum F {} declare module 'm' { export = x } namespace A.B { export let c }",
-        "import type { A } from 'a'; import { type B, type as as } from 'b'; import x = require('y'); export type { C }; export as namespace Z; import type D, { } from 'd'",
+        "import type { A } from 'a'; import { type B, type as as } from 'b'; import x = require('y'); export type { C }; export as namespace Z",
         "function f(x: string): number; function f(x: any) { return 1 } declare function g(): void; declare global { var z }",
         "const f = <T,>(x: T): x is T => x; const h = async <T>(x: T): Promise<T> => x",
         "@dec() class A { @a.b x; @c() m(@d p) {} } let t: [a: string, b?: number, ...c: d[]]",
@@ -707,4 +707,146 @@ fn go() {
     ];
     let invalid: Vec<String> = declarations.iter().map(file).chain(statements.iter().map(body)).collect();
     reject(t, &invalid.iter().map(String::as_str).collect::<Vec<_>>());
+}
+
+/// Found by comparing small snippets with `tsc`.
+#[test]
+fn typescript_rules() {
+    accept(
+        lang(Language::TypeScript),
+        &[
+            "interface A<> {} type B<> = 1; (a<b>).c; a<b>?.(); type C = readonly (1 | 2)[]; type D = readonly [1]",
+            "abstract class A { protected abstract readonly a: 1; private static override readonly b = 1; public abstract get c(): 1; declare readonly d: 1; static accessor e = 1 }",
+            "class A { constructor(private readonly a?: 1, public b = 2, ...c: 3[]) {} set a(b: 1) {} get b(): 1 { return 1 } constructor(a: 1); m<T>(a: T): T { return a } }",
+            "const a = { toJSON(this: B): 1 { return 1 }, m<T>(a?: T, b = 1) {}, *g(): any {} }",
+            "let x: [a?: 1, ...b: 2[]]; let y: [1, 2?, ...3[]]; enum A { ['a'] = 1, 'b' } try {} catch (e: unknown) {} try {} catch (e: any) {}",
+            "declare const a = 1, b = -1, c = E.A, d: 1; declare module 'a' { export const e = 'f' } import type G = require('g'); let h!: 1",
+        ],
+    );
+    reject(
+        lang(Language::TypeScript),
+        &[
+            "import type A, { B } from 'a'",
+            "class A { constructor(readonly readonly a: 1) {} }",
+            "class A { constructor(readonly private a: 1) {} }",
+            "class A { constructor(private {a}: any) {} }",
+            "class A { static private a = 1 }",
+            "class A { declare declare a: 1 }",
+            "class A { accessor readonly a = 1 }",
+            "class A { abstract a: 1 }",
+            "abstract class A { abstract a = 1 }",
+            "abstract class A { abstract m() {} }",
+            "class A { readonly m() {} }",
+            "type A = { readonly m(): 1 }",
+            "function* f(): any;",
+            "class A { *m(): any; }",
+            "let x: import(A)",
+            "let x: import('a', 1)",
+            "enum A { [b] = 2 }",
+            "let x: [a?: 1, b: 2]",
+            "let x!: 1 = 1",
+            "let x!",
+            "declare let x: 1 = 1",
+            "declare const x = 1 + 1",
+            "type A = infer U",
+            "function f(a?, b) {}",
+            "function f(a? = 1) {}",
+            "function f(...a?) {}",
+            "class A { set a(b): void {} }",
+            "class A { set a(b?) {} }",
+            "({ get a<T>() { return 1 } })",
+            "class A { constructor<T>() {} }",
+            "class A { constructor(): 1 {} }",
+            "try {} catch (e: string) {}",
+            "class A { @a constructor() {} }",
+            "module 'a' {}",
+            "import type a = b",
+            "using x",
+            "for (using x in y) {}",
+            "let x: readonly 1",
+            "a<b>.c",
+        ],
+    );
+}
+
+/// Found by comparing small snippets with `Prism`.
+#[test]
+fn ruby_rules() {
+    accept(
+        lang(Language::Ruby),
+        &[
+            "def slice\n  .slice\nend\ndef nil.a; end\ndef a::b; end",
+            "class A.b::C; end\nclass (a)::B; end\nclass self::B < C; end\nmodule @a::B; end",
+            "a ..< b\n(a..) != b\na.. << 1\na..<<X\nX",
+            "(a == b) == c\na == b && c != d\na < b == c\na == b\n!c",
+            "alias $a $b\nalias a b if c\n(alias a b)\nif a then undef b end",
+            "case (x in y) when true then 1 end\ncase a and b\nwhen 1 then 2 end",
+        ],
+    );
+    reject(
+        lang(Language::Ruby),
+        &[
+            "def f(A) end",
+            "def f(A: 1) end",
+            "foo { |a; B| }",
+            "->((A, b)) {}",
+            "def super.a; end",
+            "a == b == c",
+            "a <=> b != c",
+            "def __FILE__.a; end",
+            "alias a @b",
+            "undef @a",
+            "x = alias a b",
+            "foo undef a",
+            "case 1 if b\nwhen 1 then 2 end",
+            "case x, y = 1\nwhen 1 then 2 end",
+            "case x\nin @i then 1 end",
+        ],
+    );
+}
+
+/// Found by comparing small snippets with `rustc`.
+#[test]
+fn rust_rules() {
+    accept(
+        lang(Language::Rust),
+        &[
+            "fn f() { 0x1..2; 0x1.max(2); 1e_3; 1E-3f64; 0b1_u8; 1f16; 0xef32; b\"a\\xff\"; '\\u{1_0}'; 340282366920938463463374607431768211455; } m!(1foo \"a\"b 'a'c);",
+        ],
+    );
+    reject(
+        lang(Language::Rust),
+        &[
+            "fn f() { 1e; }",
+            "fn f() { 1.5e; }",
+            "fn f() { 0b1.0; }",
+            "fn f() { 0x1.0; }",
+            "fn f() { 0b1e3; }",
+            "fn f() { 1foo; }",
+            "fn f() { 1.0u8; }",
+            "fn f() { 1i7; }",
+            "fn f() { 'a'_; }",
+            "fn f() { \"a\"foo; }",
+            "fn f() { 'a'u8; }",
+            "fn f() { b'é'; }",
+            "fn f() { b\"é\"; }",
+            "fn f() { '\\u{}'; }",
+            "fn f() { '\\u{_1}'; }",
+            "fn f() { c\"\\0\"; }",
+            "fn f() { '\t'; }",
+            "fn f() { 999999999999999999999999999999999999999999; }",
+            "m!(1e);",
+            "m!(0b12);",
+            "m!('a'_);",
+        ],
+    );
+}
+
+/// Errors inside a function that is part of a guess, such as an arrow function's parameters, are kept with their text.
+#[test]
+fn errors_in_guesses() {
+    for src in ["((a = function () { let = ; }) => a)", "((a = class { b c }) => a)"] {
+        let r = Source::from_str(src, lang(Language::JavaScript)).parse();
+        assert!(!r.diagnostics.is_empty() && r.diagnostics.iter().all(|d| !d.message.is_empty()), "{src}: {:?}", r.diagnostics);
+    }
 }

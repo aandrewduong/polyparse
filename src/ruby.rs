@@ -27,6 +27,8 @@ struct Rb<'a> {
     command_ok: Command,
     /// In a method body, where constants, classes and `BEGIN` are not allowed.
     in_def: bool,
+    /// Where the current statement starts. Only there can `alias`, `undef` and `BEGIN` be used.
+    statement_start: u32,
     /// Where the last call without parentheses ended.
     command_end: u32,
     /// Where the last one that took a `do` block ended. It cannot be an operand.
@@ -72,6 +74,7 @@ pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core
         multi_ok: false,
         command_ok: Command::No,
         in_def: false,
+        statement_start: u32::MAX,
         command_end: u32::MAX,
         do_end: u32::MAX,
         ready: None,
@@ -546,6 +549,7 @@ impl<'a> Rb<'a> {
     fn statement(&mut self) -> R<NodeId> {
         self.nest(|p| {
             let s = p.start();
+            p.statement_start = s;
             let mut n = p.expr_statement()?;
             while !p.c.tok.nl && p.is(Tk::Word) {
                 n = match p.text() {
@@ -863,6 +867,10 @@ impl<'a> Rb<'a> {
             if t == "=~" && self.c.ast.kind(left) == K::RegularExpression {
                 self.declare_captures(left);
             }
+            let equality = ["==", "!=", "===", "=~", "!~", "<=>"];
+            if equality.contains(&t) && !self.c.tok.nl && self.at_any(&equality) {
+                return self.fail(format!("Parentheses are needed before {}", self.found()));
+            }
             left = match t {
                 "&&" => node!(self, And, s, { left: left, right: right }),
                 "||" => node!(self, Or, s, { left: left, right: right }),
@@ -892,6 +900,8 @@ impl<'a> Rb<'a> {
     fn ends_range(&self) -> bool {
         self.is(Tk::Eof)
             || self.at_any(&[")", "]", "}", ",", ";", "=>", "&.", ".", "|", "=", "&&", "||", "==", "?", ":"]) && !self.starts_literal()
+            || self.at_any(&["<", ">", "<=", ">=", "<=>", "!=", ">>", "===", "=~"])
+            || (self.at("<<") && self.after().is_ascii_whitespace())
             || (self.is(Tk::Word)
                 && is_continuation(self.text())
                 && !matches!(self.text(), "if" | "unless" | "while" | "until")
@@ -1219,7 +1229,7 @@ impl<'a> Rb<'a> {
         if self.eat(";") {
             while !self.at("|") {
                 let ls = self.start();
-                let n = self.local_name()?;
+                let n = self.parameter_name()?;
                 locals.push(node!(self, LocalVariable, ls, { name: n }));
                 if !self.eat(",") {
                     break;
@@ -1240,6 +1250,14 @@ impl<'a> Rb<'a> {
         Ok(Span::new(t.start, t.end))
     }
 
+    /// The name of a parameter, which cannot be a constant.
+    fn parameter_name(&mut self) -> R<Span> {
+        if self.text().starts_with(char::is_uppercase) {
+            return self.fail("A parameter cannot be a constant");
+        }
+        self.local_name()
+    }
+
     /// Formal parameters up to `close` (not consumed).
     fn params(&mut self, close: &str) -> R<Vec<NodeId>> {
         let mut v = self.c.ast.list();
@@ -1249,7 +1267,7 @@ impl<'a> Rb<'a> {
                 break;
             }
             let s = self.start();
-            let optional_name = |p: &mut Self| if p.is_name() { p.local_name().map(Some) } else { Ok(None) };
+            let optional_name = |p: &mut Self| if p.is_name() { p.parameter_name().map(Some) } else { Ok(None) };
             v.push(if self.eat("*") {
                 let name = optional_name(self)?;
                 node!(self, RestParameter, s, { name: name })
@@ -1268,6 +1286,9 @@ impl<'a> Rb<'a> {
             } else if self.at("(") {
                 self.destructured()?
             } else if self.at_label() {
+                if self.text().starts_with(char::is_uppercase) {
+                    return self.fail("A parameter cannot be a constant");
+                }
                 // Unlike other parameters, these may be named after a keyword: `do:`.
                 self.declare(self.text());
                 let t = self.bump();
@@ -1277,7 +1298,7 @@ impl<'a> Rb<'a> {
                 let default = if none { None } else { Some(self.arg()?) };
                 node!(self, KeywordParameter, s, { name: name, default: default })
             } else {
-                let name = self.local_name()?;
+                let name = self.parameter_name()?;
                 if self.eat("=") {
                     let default = self.arg()?;
                     node!(self, OptionalParameter, s, { name: name, default: default })
@@ -1339,10 +1360,10 @@ impl<'a> Rb<'a> {
                 v.push(if p.at("(") {
                     p.destructured()?
                 } else if p.eat("*") {
-                    let name = if p.is_name() { Some(p.local_name()?) } else { None };
+                    let name = if p.is_name() { Some(p.parameter_name()?) } else { None };
                     node!(p, RestParameter, ps, { name: name })
                 } else {
-                    let name = p.local_name()?;
+                    let name = p.parameter_name()?;
                     node!(p, RequiredParameter, ps, { name: name })
                 });
                 if !p.eat(",") {
@@ -2165,6 +2186,9 @@ impl<'a> Rb<'a> {
                 let (args, block) = self.call_rest(command)?;
                 Ok(node!(self, Super, s, { arguments: args, block: Opt(block) }))
             }
+            "alias" | "undef" | "BEGIN" if self.statement_start != s => {
+                self.fail(format!("{} can only be used as a statement", self.found()))
+            }
             "alias" => {
                 self.bump();
                 let new = self.alias_name()?;
@@ -2220,6 +2244,9 @@ impl<'a> Rb<'a> {
             return self.symbol();
         }
         if self.is(Tk::Special) {
+            if self.text().starts_with('@') {
+                return self.fail(format!("Expected a method name but found {}", self.found()));
+            }
             return self.primary();
         }
         let name = self.method_name(true)?;
@@ -2275,7 +2302,7 @@ impl<'a> Rb<'a> {
     fn case(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
-        let subject = if self.c.tok.nl || self.at_any(&[";", "when"]) { None } else { Some(self.statement()?) };
+        let subject = if self.c.tok.nl || self.at_any(&[";", "when"]) { None } else { Some(self.expr()?) };
         while self.eat(";") {}
         let mut clauses = self.c.ast.list();
         let matching = self.at("in");
@@ -2369,9 +2396,12 @@ impl<'a> Rb<'a> {
             if !self.eat("::") {
                 self.expect(".")?;
             }
-        } else if matches!(self.c.tok.kind, Tk::Word | Tk::Special) && matches!(self.peek(), ("." | "::", t) if !t.nl) {
+        } else if matches!(self.c.tok.kind, Tk::Word | Tk::Special) && matches!(self.peek(), (n, t) if n == "." || (n == "::" && !t.nl)) {
             let rs = self.start();
             let text = self.text();
+            if self.c.tok.keyword && !matches!(text, "self" | "nil" | "true" | "false") {
+                return self.fail(format!("Methods cannot be defined on {}", self.found()));
+            }
             let t = self.bump();
             let name = Span::new(t.start, t.end);
             receiver = Some(if text == "self" {
@@ -2494,18 +2524,18 @@ impl<'a> Rb<'a> {
                 Ok(node!(p, SingletonClass, s, { expression: e, body: body, rescues: Opt(rescues), else: Opt(orelse), ensure: Opt(ensure) }))
             }));
         }
-        let name = match self.constant_path() {
-            Ok(n) => n,
-            // `class foo::Bar`
-            Err(e) if self.is_name() => {
-                let n = self.target_item()?;
-                if self.c.ast.kind(n) != K::ConstantPath {
-                    return Err(e);
-                }
-                n
+        let ns = self.start();
+        let simple = self.at("::") || (self.is(Tk::Word) && self.text().starts_with(char::is_uppercase));
+        let mut name = if simple { self.constant_path()? } else { self.fresh(Self::primary)? };
+        if !simple || self.op(".") || self.op("&.") {
+            // `class foo::Bar` and `class A.b::Bar`.
+            let n = self.fresh(|p| p.postfix(ns, name, Command::No))?;
+            name = self.to_target(n)?;
+            if self.c.ast.kind(name) != K::ConstantPath {
+                let span = self.c.ast.span(name);
+                return Err(Box::new(Diagnostic { message: "Expected a constant name".into(), span }));
             }
-            Err(e) => return Err(e),
-        };
+        }
         let sup = if !module && self.op("<") {
             self.bump();
             let e = self.expr()?;
@@ -2736,7 +2766,6 @@ impl<'a> Rb<'a> {
             return self.unary();
         }
         if self.at("->")
-            || self.is(Tk::Special)
             || matches!(self.c.tok.kind, Tk::Num | Tk::Str)
             || self.at_any(&[":", "/", "/=", "%", "%=", "<<", "?", "nil", "true", "false", "self", "__FILE__", "__LINE__", "__ENCODING__"])
         {

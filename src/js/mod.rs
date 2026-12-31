@@ -11,7 +11,6 @@ mod ts;
 use crate::common::*;
 use crate::{Diagnostic, JsOptions, Span};
 use early::{Label, Scope};
-use std::collections::HashSet;
 
 pub(crate) struct Js<'a> {
     pub c: Core<'a>,
@@ -28,16 +27,18 @@ pub(crate) struct Js<'a> {
     prologue: bool,
     no_in: bool,
     no_cond_type: bool,
+    /// In the `extends` clause of a conditional type, where `infer` is allowed.
+    can_infer: bool,
     /// Parsing the middle operand of `a ? b : c`.
     in_cond: bool,
     /// Parsing a class `extends` clause or decorator: `{`/`[` ends it.
     no_type_args: bool,
     /// Offsets of `(`/`<` already known not to start an arrow function.
-    not_arrow: HashSet<u32>,
+    not_arrow: Offsets,
     /// Offsets of `extends` after `infer U` already known to start a conditional type.
-    not_constraint: HashSet<u32>,
+    not_constraint: Offsets,
     /// Offsets of parenthesised expressions that would be patterns without the parentheses.
-    paren: HashSet<u32>,
+    paren: Offsets,
     /// At the top level of a module or namespace, where `import` and `export` may appear.
     top: bool,
     /// What is only allowed in patterns, such as `{a = 1}`, awaiting reinterpretation as one.
@@ -59,11 +60,12 @@ pub(crate) fn parse<'a>(src: &'a str, stack: u32, buffers: crate::ast::Buffers, 
         prologue: false,
         no_in: false,
         no_cond_type: false,
+        can_infer: false,
         in_cond: false,
         no_type_args: false,
-        not_arrow: HashSet::new(),
-        not_constraint: HashSet::new(),
-        paren: HashSet::new(),
+        not_arrow: Offsets::default(),
+        not_constraint: Offsets::default(),
+        paren: Offsets::default(),
         top: false,
         cover: Vec::new(),
     };
@@ -121,12 +123,21 @@ impl<'a> Js<'a> {
         r
     }
 
+    /// Runs `f` with errors only counted, or with their text again where they are recorded.
+    fn with_quiet<T>(&mut self, quiet: bool, f: impl FnOnce(&mut Self) -> T) -> T {
+        let saved = std::mem::replace(&mut self.c.quiet, quiet);
+        let r = f(self);
+        self.c.quiet = saved;
+        r
+    }
+
     /// Tries `f`, rewinding completely if it fails.
     fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> R<T>) -> Option<T> {
         let m = self.c.mark();
         let cover = self.cover.len();
         let (depth, scope, labels) = (self.c.depth, self.scope, self.labels.len());
-        match f(self) {
+        let r = self.with_quiet(true, f);
+        match r {
             Ok(v) => Some(v),
             Err(_) => {
                 self.c.reset(m);
