@@ -44,7 +44,7 @@ for (const [k, v] of Object.entries(same)) {
 }
 // Syntax errors outside the range 1000 to 1999: assignment targets, `super`, `yield` and `await` in
 // parameters, `import.x`, `new.target`, and `delete`.
-const laterCodes = new Set([2335, 2337, 2357, 2364, 2462, 2487, 2523, 2524, 2660, 2777, 2779, 17012, 17013, 18011]);
+const laterCodes = new Set([2335, 2337, 2357, 2364, 2462, 2487, 2523, 2524, 2660, 2777, 2779, 17012, 17013, 18011, 8020, 17019, 17020]);
 const bin = path.join(path.dirname(fileURLToPath(import.meta.url)), '..', 'target/release/examples/dump');
 const stats = { same: 0, bothReject: 0, weReject: 0, weAccept: 0, differ: 0, nodes: 0 };
 let shown = 0;

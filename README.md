@@ -122,8 +122,8 @@ Eclipse JDT for Java and Prism for Ruby. To see them for some code, print its tr
 - `.js` files are parsed as modules, which are always in strict mode. Use `with_module(false)` for older scripts. The
   command-line tool tries both.
 - Some unlikely combinations of Ruby calls without parentheses are accepted, although Ruby rejects them.
-- A few invalid Rust literals are accepted. So are parameters without a name in traits, such as `fn f(&mutself);`, which
-  only the 2015 edition allows.
+- Rust parameters without a name are accepted in traits, such as `fn f(&mutself);`, although only the 2015 edition allows
+  them.
 - Fields are looked up by name at run time. Unlike oxc there is no struct per node type, so the compiler does not catch
   a misspelt field.
 - Rust macro arguments are kept as text.

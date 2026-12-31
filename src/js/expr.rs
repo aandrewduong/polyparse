@@ -536,6 +536,8 @@ impl<'a> Js<'a> {
                 break;
             }
             let optional = self.at("?.");
+            // In parentheses, it would end before the last token.
+            let instantiated = self.ts && self.c.ast.kind(e) == K::TSInstantiationExpression && self.c.ast.span(e).end == self.c.prev_end;
             if optional {
                 if !calls {
                     return self.fail("Optional chaining is not allowed here");
@@ -556,6 +558,10 @@ impl<'a> Js<'a> {
             } else if (optional && !self.at_lt()) || self.at(".") {
                 if !optional {
                     self.bump();
+                }
+                if instantiated {
+                    let span = self.c.ast.span(e);
+                    self.report(span, "Type arguments cannot be followed by a property");
                 }
                 let p = self.member_name()?;
                 e = node!(self, MemberExpression, s, { object: e, property: p, computed: false, optional: optional });

@@ -262,15 +262,19 @@ impl<'a> Rs<'a> {
             }
         }
         self.c.pos += 1;
-        self.suffix();
-        self.token(Tk::Str, s, false)
+        self.suffixed(Tk::Str, s)
     }
 
-    /// A literal's suffix, as in `"x"foo`, which only macros may accept.
-    fn suffix(&mut self) {
+    /// The end of a literal, with any suffix, as in `"x"foo`, which only macros may accept.
+    fn suffixed(&mut self, kind: Tk, s: usize) -> Token {
+        let from = self.c.pos;
         if !self.c.byte(0).is_ascii_digit() {
             self.c.eat_word();
         }
+        if &self.c.src[from..self.c.pos] == "_" {
+            return self.bad(s, "`_` cannot be a suffix");
+        }
+        self.token(kind, s, false)
     }
 
     fn raw_string(&mut self, s: usize) -> Token {
@@ -288,8 +292,7 @@ impl<'a> Rs<'a> {
                 return self.bad(s, "Unterminated raw string");
             }
         }
-        self.suffix();
-        self.token(Tk::Str, s, false)
+        self.suffixed(Tk::Str, s)
     }
 
     fn char(&mut self, s: usize) -> Token {
@@ -307,13 +310,34 @@ impl<'a> Rs<'a> {
             return self.bad(s, "Unterminated character literal");
         }
         self.c.pos += 1;
-        self.suffix();
-        self.token(Tk::Char, s, false)
+        self.suffixed(Tk::Char, s)
     }
 
     fn number(&mut self, s: usize) -> Token {
         if self.c.byte(0) == b'0' && matches!(self.c.byte(1), b'x' | b'o' | b'b') {
+            let radix = match self.c.byte(1) {
+                b'x' => 16,
+                b'o' => 8,
+                _ => 2,
+            };
+            self.c.pos += 2;
+            let digits = self.c.pos;
+            while self.c.byte(0) == b'_' || char::from(self.c.byte(0)).is_digit(radix) {
+                self.c.pos += 1;
+            }
+            let none = self.c.src.as_bytes()[digits..self.c.pos].iter().all(|b| *b == b'_');
+            let wrong = self.c.byte(0).is_ascii_digit();
             self.c.eat_word();
+            if none || wrong {
+                return self.bad(s, if wrong { "Invalid digit for this radix" } else { "Expected digits after the radix prefix" });
+            }
+            // `0x1.0` is one bad number, but `0x1..2` and `0x1.max(2)` are fine.
+            let next = self.c.rest().chars().nth(1);
+            if self.c.byte(0) == b'.' && next != Some('.') && !next.is_some_and(is_ident_start) {
+                self.c.pos += 1;
+                self.c.eat_word();
+                return self.bad(s, "Only decimal numbers can have a fraction");
+            }
             return self.token(Tk::Num, s, false);
         }
         let digits = |p: &mut Self| {
@@ -331,6 +355,11 @@ impl<'a> Rs<'a> {
         if matches!(self.c.byte(0), b'e' | b'E') && self.c.byte(1 + sign).is_ascii_digit() {
             self.c.pos += 1 + sign;
             digits(self);
+        } else if matches!(self.c.byte(0), b'e' | b'E')
+            && !self.c.rest()[1..].trim_start_matches('_').starts_with(|c: char| c.is_ascii_digit())
+        {
+            self.c.eat_word();
+            return self.bad(s, "Expected digits in the exponent");
         }
         self.c.eat_word();
         self.token(Tk::Num, s, false)
@@ -2292,13 +2321,10 @@ impl<'a> Rs<'a> {
                 if radix != 10 {
                     let body = &clean[2..];
                     let n = body.find(|c: char| !c.is_digit(radix)).unwrap_or(body.len());
-                    if n == 0 {
-                        return bad("Expected digits after the radix prefix");
-                    }
                     let v = body[..n].chars().fold(0.0, |a, c| a * radix as f64 + f64::from(c.to_digit(radix).unwrap()));
                     let suffix = body[n..].to_owned();
-                    if suffix.starts_with(|c: char| c.is_ascii_digit()) {
-                        return bad("Invalid digit for this radix");
+                    if !is_int_suffix(&suffix) {
+                        return bad("Invalid suffix for this number");
                     }
                     return Ok(node!(self, LitInt, t.start, { value: v, suffix: suffix, raw: raw }));
                 }
@@ -2312,7 +2338,14 @@ impl<'a> Rs<'a> {
                     .map_or(clean.len(), |x| x.0);
                 let (num, suffix) = clean.split_at(n);
                 let Ok(v) = num.parse::<f64>() else { return bad("Invalid number literal") };
-                let float = num.contains(['.', 'e', 'E']) || matches!(suffix, "f16" | "f32" | "f64" | "f128");
+                let fraction = num.contains(['.', 'e', 'E']);
+                let float = fraction || matches!(suffix, "f16" | "f32" | "f64" | "f128");
+                if !(matches!(suffix, "" | "f16" | "f32" | "f64" | "f128") || (!fraction && is_int_suffix(suffix))) {
+                    return bad("Invalid suffix for this number");
+                }
+                if !float && num.parse::<u128>().is_err() {
+                    return bad("This number is too large");
+                }
                 let suffix = suffix.to_owned();
                 if float {
                     node!(self, LitFloat, t.start, { value: v, suffix: suffix, raw: raw })
@@ -2326,6 +2359,15 @@ impl<'a> Rs<'a> {
                 let Some(v) = unescape(&text[1 + usize::from(byte)..end], if byte { "b" } else { "" }) else {
                     return bad("Invalid escape sequence");
                 };
+                if end + 1 != text.len() {
+                    return bad("Character literals have no suffix");
+                }
+                if byte && !text.is_ascii() {
+                    return bad("Byte literals can only contain ASCII");
+                }
+                if matches!(&text[1 + usize::from(byte)..end], "\t" | "\n" | "\r" | "'") {
+                    return bad("This character must be escaped");
+                }
                 if v.chars().count() != 1 {
                     return bad("Character literals must contain exactly one character");
                 }
@@ -2343,6 +2385,15 @@ impl<'a> Rs<'a> {
                 let bytes = prefix.starts_with('b');
                 let v = if is_raw { Some(body.replace("\r\n", "\n")) } else { unescape(body, prefix) };
                 let Some(v) = v else { return bad("Invalid escape sequence in string") };
+                if !text[end + 1..].trim_start_matches('#').is_empty() {
+                    return bad("String literals have no suffix");
+                }
+                if bytes && !body.is_ascii() {
+                    return bad("Byte strings can only contain ASCII");
+                }
+                if prefix.starts_with('c') && v.contains('\0') {
+                    return bad("C strings cannot contain a null character");
+                }
                 if bytes {
                     node!(self, LitByteStr, t.start, { value: v, raw: raw })
                 } else if prefix.starts_with('c') {
@@ -2354,6 +2405,10 @@ impl<'a> Rs<'a> {
             _ => return Err(Box::new(Diagnostic { message: "Expected a literal".into(), span: raw })),
         })
     }
+}
+
+fn is_int_suffix(s: &str) -> bool {
+    matches!(s, "" | "i8" | "i16" | "i32" | "i64" | "i128" | "isize" | "u8" | "u16" | "u32" | "u64" | "u128" | "usize")
 }
 
 /// Whether the escapes of a string or character are valid, for macro arguments, which are not decoded.
@@ -2398,6 +2453,7 @@ fn unescape(s: &str, prefix: &str) -> Option<String> {
             'u' if prefix != "b" => {
                 it.next_if_eq(&'{')?;
                 let mut v = 0u32;
+                it.peek().filter(|c| c.is_ascii_hexdigit())?;
                 loop {
                     match it.next()? {
                         '}' => break,

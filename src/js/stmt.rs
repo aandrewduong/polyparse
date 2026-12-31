@@ -1,4 +1,4 @@
-use super::early::Parent;
+use super::early::{modifier, Parent};
 use super::*;
 use crate::ast::{Field, NodeId, Opt, Raw};
 use crate::kind::Kind as K;
@@ -16,6 +16,11 @@ impl<'a> Js<'a> {
 
     /// Statements up to `}` or the end of input, resynchronising after errors.
     fn statements(&mut self, top: bool) -> Vec<NodeId> {
+        // Errors recorded here are kept even in a function that is part of a guess, so they need their text.
+        self.with_quiet(false, |p| p.statement_list(top))
+    }
+
+    fn statement_list(&mut self, top: bool) -> Vec<NodeId> {
         let mut v = self.c.ast.list();
         let mut directives = std::mem::take(&mut self.prologue);
         let mut ambient_reported = false;
@@ -261,6 +266,7 @@ impl<'a> Js<'a> {
                     if matches!(t.kind, Tk::Word) && !t.nl {
                         self.bump();
                         let list = self.declarators()?;
+                        self.initialised("using", &list);
                         self.semi()?;
                         return Ok(node!(self, VariableDeclaration, s, { declarations: list, kind: "await using" }));
                     }
@@ -399,6 +405,8 @@ impl<'a> Js<'a> {
         let list = self.declarators()?;
         if !self.ambient && !declare {
             self.initialised(kind, &list);
+        } else {
+            self.check_ambient_values(kind, &list);
         }
         self.semi()?;
         Ok(node!(self, VariableDeclaration, s, { declarations: list, kind: kind, declare: Opt(declare) }))
@@ -415,9 +423,12 @@ impl<'a> Js<'a> {
     fn initialised(&mut self, kind: &str, list: &[NodeId]) {
         for &d in list {
             let pattern = self.c.ast.raw_node(d, name!("id")).is_some_and(|i| self.c.ast.kind(i) != K::Identifier);
-            if (kind == "const" || pattern) && self.c.ast.raw_node(d, name!("init")).is_none() {
+            if (matches!(kind, "const" | "using") || pattern) && self.c.ast.raw_node(d, name!("init")).is_none() {
                 let sp = self.c.ast.span(d);
-                self.report(sp, if pattern { "Destructuring needs a value" } else { "`const` declarations must be initialised" });
+                self.report(
+                    sp,
+                    if pattern { "Destructuring needs a value" } else { "`const` and `using` declarations must be initialised" },
+                );
             }
         }
     }
@@ -433,7 +444,11 @@ impl<'a> Js<'a> {
                 definite = true;
             }
             self.annotate(id)?;
+            let typed = !definite || self.has(id, name!("typeAnnotation"));
             let init = if self.eat("=") { Some(self.assign()?) } else { None };
+            if definite && (init.is_some() || !typed) {
+                self.report(Span::new(s, self.c.prev_end), "`!` needs a type and cannot go with a value");
+            }
             v.push(node!(self, VariableDeclarator, s, { id: id, init: init, definite: Opt(definite) }));
             if !self.eat(",") {
                 return Ok(v);
@@ -487,6 +502,10 @@ impl<'a> Js<'a> {
                     self.to_pattern(left)?;
                 } else {
                     let list = self.c.ast.raw_list(left, name!("declarations"));
+                    if !of && matches!(self.c.ast.raw(left, name!("kind")), Some(Raw::Static("using"))) {
+                        let span = self.c.ast.span(left);
+                        self.report(span, "A `for`-`in` loop cannot declare a `using` variable");
+                    }
                     if list.len() != 1 {
                         return self.fail("Only one variable can be declared in this loop");
                     }
@@ -514,7 +533,7 @@ impl<'a> Js<'a> {
         }
         if let (true, Some(d)) = (is_decl, init) {
             let list = self.c.ast.raw_list(d, name!("declarations"));
-            let constant = matches!(self.c.ast.raw(d, name!("kind")), Some(Raw::Static("const")));
+            let constant = matches!(self.c.ast.raw(d, name!("kind")), Some(Raw::Static("const" | "using")));
             self.initialised(if constant { "const" } else { "" }, &list);
         }
         self.expect(";")?;
@@ -537,6 +556,7 @@ impl<'a> Js<'a> {
             if self.eat("(") {
                 let p = self.pattern()?;
                 self.annotate(p)?;
+                self.check_catch_type(p);
                 param = Some(p);
                 self.expect(")")?;
             }
@@ -548,6 +568,29 @@ impl<'a> Js<'a> {
             return self.fail("Expected `catch` or `finally`");
         }
         Ok(node!(self, TryStatement, s, { block: block, handler: handler, finalizer: finalizer }))
+    }
+
+    /// The type of a caught value can only be `any`, `unknown` or a name for one of these.
+    fn check_catch_type(&mut self, param: NodeId) {
+        let Some(a) = self.c.ast.raw_node(param, name!("typeAnnotation")) else { return };
+        let Some(ty) = self.c.ast.raw_node(a, name!("typeAnnotation")) else { return };
+        let keyword = matches!(
+            self.c.ast.kind(ty),
+            K::TSStringKeyword
+                | K::TSNumberKeyword
+                | K::TSBooleanKeyword
+                | K::TSBigIntKeyword
+                | K::TSSymbolKeyword
+                | K::TSObjectKeyword
+                | K::TSVoidKeyword
+                | K::TSNullKeyword
+                | K::TSUndefinedKeyword
+                | K::TSNeverKeyword
+        );
+        if keyword {
+            let span = self.c.ast.span(ty);
+            self.report(span, "A caught value can only have the type `any` or `unknown`");
+        }
     }
 
     fn switch_statement(&mut self) -> R<NodeId> {
@@ -708,24 +751,35 @@ impl<'a> Js<'a> {
         }
         self.scope.no_suspend = no_suspend;
         self.expect(")")?;
+        if self.ts && v.len() > 1 {
+            self.check_optional(&v);
+        }
         Ok(v)
     }
 
     fn param(&mut self) -> R<NodeId> {
         let s = self.start();
         let decorators = if self.at("@") { self.decorators()? } else { Vec::new() };
-        let (mut access, mut readonly, mut over, mut is_prop) = (None, false, false, false);
+        let (mut access, mut readonly, mut over, mut seen) = (None, false, false, 0);
         while self.ts && self.at_any(&["public", "private", "protected", "readonly", "override"]) {
             let (n, t) = self.peek();
             if !(matches!(t.kind, Tk::Word | Tk::Special) || matches!(n, "{" | "[")) {
                 break;
             }
             match self.text() {
-                "readonly" => readonly = true,
-                "override" => over = true,
-                t => access = Some(Self::static_text(t)),
+                "readonly" => {
+                    self.check_modifier(&mut seen, modifier::READONLY);
+                    readonly = true;
+                }
+                "override" => {
+                    self.check_modifier(&mut seen, modifier::OVERRIDE);
+                    over = true;
+                }
+                t => {
+                    self.check_modifier(&mut seen, modifier::ACCESS);
+                    access = Some(Self::static_text(t));
+                }
             }
-            is_prop = true;
             self.bump();
         }
         let ps = self.start();
@@ -736,17 +790,25 @@ impl<'a> Js<'a> {
         } else {
             self.pattern()?
         };
-        if self.ts && self.eat("?") {
+        let optional = self.ts && self.eat("?");
+        if optional {
             self.c.ast.add(id, name!("optional"), Raw::Bool(true));
             self.c.ast.set_span(id, Span::new(ps, self.c.prev_end));
         }
         self.annotate(id)?;
         let mut n = id;
-        if self.c.ast.kind(id) != K::RestElement && self.eat("=") {
+        let rest = self.c.ast.kind(id) == K::RestElement;
+        if optional && (rest || self.at("=")) {
+            self.report(Span::new(ps, self.c.prev_end), "This parameter is already optional, so it cannot have a `?`");
+        }
+        if !rest && self.eat("=") {
             let right = self.bracketed(Self::assign)?;
             n = node!(self, AssignmentPattern, ps, { left: id, right: right });
         }
-        if is_prop {
+        if seen != 0 {
+            if matches!(self.c.ast.kind(id), K::ObjectPattern | K::ArrayPattern) {
+                self.report(Span::new(s, self.c.prev_end), "A parameter with a modifier needs a plain name");
+            }
             return Ok(node!(self, TSParameterProperty, s, {
                 accessibility: Opt(access), readonly: Opt(readonly), override: Opt(over), decorators: Opt(decorators), parameter: n }));
         }
@@ -777,6 +839,7 @@ impl<'a> Js<'a> {
         let tp = self.type_params()?;
         let scope = Scope { new_target: true, super_property: false, super_call: false, no_arguments: false, ..self.scope };
         let (params, ret, body) = self.fn_rest(is_async, is_gen, decl, scope, id)?;
+        self.check_generator(s, is_gen && body.is_none());
         Ok(match body {
             None => node!(self, TSDeclareFunction, s, {
                 id: id, expression: false, generator: is_gen, async: is_async,
@@ -824,6 +887,7 @@ impl<'a> Js<'a> {
         let tp = self.type_params()?;
         let scope = Scope { new_target: true, super_property: true, super_call, no_arguments: false, ..self.scope };
         let (params, ret, body) = self.fn_rest(is_async, is_gen, bodiless, scope, None)?;
+        self.check_generator(s, is_gen && body.is_none());
         Ok(match body {
             Some(b) => node!(self, FunctionExpression, s, {
                 id: None::<NodeId>, expression: false, generator: is_gen, async: is_async,
@@ -832,6 +896,12 @@ impl<'a> Js<'a> {
                 id: None::<NodeId>, expression: false, generator: is_gen, async: is_async,
                 typeParameters: Opt(tp), params: params, returnType: Opt(ret), body: None::<NodeId> }),
         })
+    }
+
+    fn check_generator(&mut self, s: u32, bodiless: bool) {
+        if bodiless {
+            self.report(Span::new(s, self.c.prev_end), "A generator needs a body");
+        }
     }
 
     /// Getters take nothing and setters one value.
@@ -845,6 +915,19 @@ impl<'a> Js<'a> {
         if !ok {
             let span = self.c.ast.span(function);
             self.report(span, if kind == "get" { "A getter has no parameters" } else { "A setter has exactly one parameter" });
+        } else if self.ts && matches!(kind, "get" | "set" | "constructor") {
+            let set = kind == "set";
+            let message = if self.has(function, name!("typeParameters")) {
+                "This cannot have type parameters"
+            } else if kind != "get" && self.has(function, name!("returnType")) {
+                "This cannot have a return type"
+            } else if set && self.has(list[0], name!("optional")) {
+                "The parameter of a setter cannot be optional"
+            } else {
+                return Ok(());
+            };
+            let span = self.c.ast.span(function);
+            self.report(span, message);
         }
         Ok(())
     }
@@ -933,6 +1016,7 @@ impl<'a> Js<'a> {
         let ambient = self.ambient || declare;
         let saved = std::mem::replace(&mut self.ambient, ambient);
         self.scope.derived = sup.is_some();
+        self.scope.abstract_class = is_abstract;
         let members = self.bracketed(|p| {
             let (scope, labels) = (p.scope, p.labels.len());
             let mut v = p.c.ast.list();
@@ -941,7 +1025,7 @@ impl<'a> Js<'a> {
                     continue;
                 }
                 let ms = p.start();
-                match p.member() {
+                match p.with_quiet(false, Self::member) {
                     Ok(m) => v.push(m),
                     Err(e) => {
                         p.scope = scope;
@@ -990,7 +1074,7 @@ impl<'a> Js<'a> {
         let decorators = self.decorators()?;
         let (mut is_static, mut is_abstract, mut readonly, mut over, mut declare, mut accessor) =
             (false, false, false, false, false, false);
-        let mut access = None;
+        let (mut access, mut seen) = (None, 0);
         while self.is(Tk::Word) {
             let t = self.text();
             match t {
@@ -1003,6 +1087,7 @@ impl<'a> Js<'a> {
                             Ok(p.statements(false))
                         })?;
                         self.expect("}")?;
+                        self.check_decorators(&decorators, true);
                         return Ok(node!(self, StaticBlock, s, { body: body }));
                     }
                     if is_static || !self.is_modifier(false) {
@@ -1018,7 +1103,25 @@ impl<'a> Js<'a> {
                 "declare" if self.ts && self.is_modifier(true) => declare = true,
                 _ => break,
             }
+            let new = match t {
+                "static" => modifier::STATIC,
+                "accessor" => modifier::ACCESSOR,
+                "abstract" => modifier::ABSTRACT,
+                "readonly" => modifier::READONLY,
+                "override" => modifier::OVERRIDE,
+                "declare" => modifier::DECLARE,
+                _ => modifier::ACCESS,
+            };
+            self.check_modifier(&mut seen, new);
             self.bump();
+        }
+        if is_abstract && (!self.scope.abstract_class || access == Some("private")) {
+            let message = if access == Some("private") {
+                "Abstract members cannot be private"
+            } else {
+                "Only abstract classes can have abstract members"
+            };
+            self.report(Span::new(s, self.c.prev_end), message);
         }
         if self.ts && self.at("[") {
             if let Some(i) = self.attempt(|p| p.index_signature(s, readonly, is_static)) {
@@ -1054,6 +1157,13 @@ impl<'a> Js<'a> {
             }
             let value = self.method_value(is_async, is_gen, true, ctor && self.scope.derived)?;
             self.accessor_params(kind, value)?;
+            self.check_decorators(&decorators, ctor);
+            if readonly {
+                self.report(Span::new(s, self.c.prev_end), "Methods cannot be `readonly`");
+            }
+            if is_abstract && self.c.ast.kind(value) == K::FunctionExpression {
+                self.report(Span::new(s, self.c.prev_end), "Abstract methods have no body");
+            }
             return Ok(if is_abstract {
                 node!(self, TSAbstractMethodDefinition, s, {
                     decorators: Opt(decorators), static: is_static, computed: computed, key: key, kind: kind, value: value,
@@ -1081,6 +1191,12 @@ impl<'a> Js<'a> {
         } else {
             None
         };
+        if definite && (value.is_some() || ty.is_none()) {
+            self.report(Span::new(s, self.c.prev_end), "`!` needs a type and cannot go with a value");
+        }
+        if is_abstract && value.is_some() {
+            self.report(Span::new(s, self.c.prev_end), "Abstract fields have no value");
+        }
         self.semi()?;
         macro_rules! field {
             ($k:ident) => {
@@ -1096,6 +1212,14 @@ impl<'a> Js<'a> {
             (false, true) => field!(TSAbstractPropertyDefinition),
             (false, false) => field!(PropertyDefinition),
         })
+    }
+
+    /// Constructors and static blocks cannot be decorated.
+    fn check_decorators(&mut self, decorators: &[NodeId], forbidden: bool) {
+        if let (Some(&d), true) = (decorators.first(), forbidden) {
+            let span = self.c.ast.span(d);
+            self.report(span, "Decorators are not allowed here");
+        }
     }
 
     // ---- modules -----------------------------------------------------------
@@ -1208,6 +1332,9 @@ impl<'a> Js<'a> {
                 if !self.at_any(&["{", "*"]) {
                     return self.fail(format!("Expected `{{` or `*` but found {}", self.found()));
                 }
+                if kind == "type" {
+                    self.report(Span::new(s, self.c.prev_end), "`import type` takes a default import or named ones, not both");
+                }
             }
         }
         let ns = self.start();
@@ -1262,6 +1389,9 @@ impl<'a> Js<'a> {
             }
             self.entity_name()?
         };
+        if kind == "type" && self.c.ast.kind(module) != K::TSExternalModuleReference {
+            self.report(Span::new(s, self.c.prev_end), "`import type a =` needs a `require`");
+        }
         self.semi()?;
         Ok(node!(self, TSImportEqualsDeclaration, s, { importKind: kind, id: id, moduleReference: module }))
     }

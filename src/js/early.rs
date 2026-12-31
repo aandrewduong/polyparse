@@ -4,7 +4,7 @@
 //! TypeScript allows a few things that JavaScript engines do not, and the other way round.
 
 use super::*;
-use crate::ast::NodeId;
+use crate::ast::{NodeId, Raw};
 use crate::kind::Kind as K;
 
 /// What surrounds the current token. Saved and restored as a whole, also when rewinding.
@@ -22,6 +22,8 @@ pub(super) struct Scope {
     pub super_call: bool,
     /// The class being parsed has an `extends` clause.
     pub derived: bool,
+    /// The class being parsed is abstract.
+    pub abstract_class: bool,
     /// In a field's value or a static block, where `arguments` means nothing.
     pub no_arguments: bool,
     /// In parameters or a static block, where `yield` and `await` are not allowed.
@@ -61,6 +63,17 @@ pub(super) enum Parent {
     Loop,
     Label,
     With,
+}
+
+/// The modifiers of class members and parameters, as a set of bits.
+pub(super) mod modifier {
+    pub const ACCESS: u8 = 1;
+    pub const STATIC: u8 = 2;
+    pub const OVERRIDE: u8 = 4;
+    pub const READONLY: u8 = 8;
+    pub const ABSTRACT: u8 = 16;
+    pub const DECLARE: u8 = 32;
+    pub const ACCESSOR: u8 = 64;
 }
 
 fn is_strict_reserved(name: &[u8]) -> bool {
@@ -169,6 +182,71 @@ impl<'a> Js<'a> {
                 self.report(span, "Private names cannot be deleted");
             }
             _ => {}
+        }
+    }
+
+    /// Checks the current token, a TypeScript modifier, against those before it.
+    pub(super) fn check_modifier(&mut self, seen: &mut u8, new: u8) {
+        use modifier::*;
+        // The modifiers that have to come later, and those that cannot be combined with this one.
+        let (later, never) = match new {
+            ACCESS => (STATIC | OVERRIDE | READONLY | ABSTRACT | ACCESSOR, 0),
+            STATIC => (OVERRIDE | READONLY | ACCESSOR, ABSTRACT),
+            OVERRIDE => (READONLY | ACCESSOR, DECLARE),
+            READONLY => (0, ACCESSOR),
+            ABSTRACT => (OVERRIDE | ACCESSOR, STATIC),
+            DECLARE => (0, OVERRIDE | ACCESSOR),
+            _ => (0, READONLY | DECLARE),
+        };
+        let message = if *seen & new != 0 {
+            "This modifier is repeated"
+        } else if *seen & never != 0 {
+            "This modifier cannot be combined with the ones before it"
+        } else if *seen & later != 0 {
+            "This modifier must come before the others"
+        } else {
+            ""
+        };
+        *seen |= new;
+        if self.ts && !message.is_empty() {
+            let t = self.c.tok;
+            self.report(Span::new(t.start, t.end), message);
+        }
+    }
+
+    pub(super) fn has(&self, n: NodeId, field: crate::ast::Field) -> bool {
+        !matches!(self.c.ast.raw(n, field), None | Some(Raw::Null | Raw::Bool(false)))
+    }
+
+    /// Reports parameters without a value after an optional one.
+    pub(super) fn check_optional(&mut self, params: &[NodeId]) {
+        let mut optional = false;
+        for &p in params {
+            let inner = if self.c.ast.kind(p) == K::TSParameterProperty { self.c.ast.raw_node(p, name!("parameter")) } else { Some(p) };
+            let Some(inner) = inner else { continue };
+            if matches!(self.c.ast.kind(inner), K::AssignmentPattern | K::RestElement) {
+                continue;
+            }
+            if self.has(inner, name!("optional")) {
+                optional = true;
+            } else if optional {
+                let span = self.c.ast.span(p);
+                self.report(span, "A required parameter cannot follow an optional one");
+            }
+        }
+    }
+
+    /// Values of variables that are only declared: just a constant without a type may have one.
+    pub(super) fn check_ambient_values(&mut self, kind: &str, list: &[NodeId]) {
+        for &d in list {
+            let Some(init) = self.c.ast.raw_node(d, name!("init")) else { continue };
+            let typed = self.c.ast.raw_node(d, name!("id")).is_some_and(|id| self.has(id, name!("typeAnnotation")));
+            let simple =
+                matches!(self.c.ast.kind(init), K::Literal | K::TemplateLiteral | K::UnaryExpression | K::Identifier | K::MemberExpression);
+            if kind != "const" || typed || !simple {
+                let span = self.c.ast.span(init);
+                self.report(span, "Only an untyped `const` can have a value here, and only a literal");
+            }
         }
     }
 

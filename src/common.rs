@@ -98,6 +98,25 @@ pub(crate) struct Mark {
     ast: AstMark,
 }
 
+/// A set of source offsets. They are looked up far more often than added, so hashing must be cheap.
+pub(crate) type Offsets = std::collections::HashSet<u32, std::hash::BuildHasherDefault<OffsetHasher>>;
+
+#[derive(Default)]
+pub(crate) struct OffsetHasher(u64);
+
+impl std::hash::Hasher for OffsetHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, bytes: &[u8]) {
+        bytes.iter().for_each(|b| self.write_u32(u32::from(*b)));
+    }
+    fn write_u32(&mut self, n: u32) {
+        // The table uses both the lowest and the highest bits.
+        self.0 = (self.0 ^ u64::from(n)).wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(26);
+    }
+}
+
 /// Deeper nesting is reported as an error.
 const MAX_DEPTH: u32 = 3000;
 

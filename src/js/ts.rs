@@ -30,7 +30,7 @@ impl<'a> Js<'a> {
             "interface" => {
                 self.bump();
                 let id = self.ident()?;
-                let tp = self.type_params()?;
+                let tp = self.type_param_list(true)?;
                 let ext = if self.eat("extends") { self.heritage(true)? } else { Vec::new() };
                 let bs = self.start();
                 let members = self.type_members()?;
@@ -41,7 +41,7 @@ impl<'a> Js<'a> {
             "type" => {
                 self.bump();
                 let id = self.ident()?;
-                let tp = self.type_params()?;
+                let tp = self.type_param_list(true)?;
                 self.expect("=")?;
                 let ty = self.ty()?;
                 self.semi()?;
@@ -119,6 +119,10 @@ impl<'a> Js<'a> {
                     }
                     id
                 };
+                if !declare && !self.ambient && self.c.ast.kind(id) == K::Literal {
+                    let span = self.c.ast.span(id);
+                    self.report(span, "Only a `declare module` can have a quoted name");
+                }
                 let body = if self.at("{") {
                     Some(self.module_block(declare)?)
                 } else {
@@ -143,6 +147,9 @@ impl<'a> Js<'a> {
         while !self.at("}") {
             let ms = self.start();
             let (key, computed) = self.prop_key()?;
+            if computed && !matches!(self.c.ast.kind(key), K::Literal | K::TemplateLiteral) {
+                self.report(Span::new(ms, self.c.prev_end), "The names in an enum cannot be computed");
+            }
             let init = if self.eat("=") { Some(self.assign()?) } else { None };
             v.push(node!(self, TSEnumMember, ms, { id: key, computed: computed, initializer: Opt(init) }));
             if !self.eat(",") {
@@ -179,6 +186,11 @@ impl<'a> Js<'a> {
     // ---- type parameters and arguments ---------------------------------------
 
     pub(super) fn type_params(&mut self) -> R<Option<NodeId>> {
+        self.type_param_list(false)
+    }
+
+    /// `tsc` lets interfaces and type aliases have `<>`.
+    fn type_param_list(&mut self, empty: bool) -> R<Option<NodeId>> {
         if !self.ts || !self.at("<") {
             return Ok(None);
         }
@@ -211,7 +223,7 @@ impl<'a> Js<'a> {
                 break;
             }
         }
-        if v.is_empty() {
+        if v.is_empty() && !empty {
             return self.fail("Type parameter list cannot be empty");
         }
         self.expect_gt()?;
@@ -309,9 +321,10 @@ impl<'a> Js<'a> {
             return Ok(check);
         }
         self.bump();
-        let saved = std::mem::replace(&mut self.no_cond_type, true);
+        let saved = (self.no_cond_type, self.can_infer);
+        (self.no_cond_type, self.can_infer) = (true, true);
         let ext = self.ty();
-        self.no_cond_type = saved;
+        (self.no_cond_type, self.can_infer) = saved;
         let ext = ext?;
         self.expect("?")?;
         let yes = self.fresh_ty()?;
@@ -397,10 +410,10 @@ impl<'a> Js<'a> {
 
     fn intersection(&mut self) -> R<NodeId> {
         let s = self.start();
-        self.eat("&");
+        let lead = self.eat("&");
         let first = self.type_operator()?;
         if !self.at("&") {
-            return Ok(first);
+            return Ok(if lead { node!(self, TSIntersectionType, s, { types: vec![first] }) } else { first });
         }
         let mut v = self.c.ast.list_of(first);
         while self.eat("&") {
@@ -419,9 +432,19 @@ impl<'a> Js<'a> {
                 let span = self.c.ast.span(ty);
                 self.report(span, "`unique` can only come before `symbol`");
             }
+            if op == "readonly" && !matches!(self.c.ast.kind(ty), K::TSArrayType | K::TSTupleType) {
+                let span = self.c.ast.span(ty);
+                // Parentheses are not in the tree, so leave those alone.
+                if !self.c.slice(s, span.start).contains('(') {
+                    self.report(span, "`readonly` can only come before an array or tuple type");
+                }
+            }
             return Ok(node!(self, TSTypeOperator, s, { operator: op, typeAnnotation: ty }));
         }
         if self.at("infer") && matches!(self.peek().1.kind, Tk::Word | Tk::Special) {
+            if !self.can_infer {
+                self.report(Span::new(s, self.c.tok.end), "`infer` is only allowed after the `extends` of a conditional type");
+            }
             self.bump();
             let ps = self.start();
             let name = self.ident()?;
@@ -613,8 +636,18 @@ impl<'a> Js<'a> {
         let s = self.start();
         self.bump();
         self.expect("(")?;
+        if !self.is(Tk::Str) {
+            return self.fail(format!("Expected a string but found {}", self.found()));
+        }
         let arg = self.fresh_ty()?;
-        let options = if self.eat(",") && !self.at(")") { Some(self.assign()?) } else { None };
+        let options = if self.eat(",") && !self.at(")") {
+            if !self.at("{") {
+                return self.fail(format!("Expected `{{` but found {}", self.found()));
+            }
+            Some(self.assign()?)
+        } else {
+            None
+        };
         self.eat(",");
         self.expect(")")?;
         let q = if self.eat(".") { Some(self.entity_name()?) } else { None };
@@ -626,6 +659,7 @@ impl<'a> Js<'a> {
         let s = self.start();
         self.bump();
         let mut v = self.c.ast.list();
+        let mut any_optional = false;
         while !self.at("]") {
             let es = self.start();
             let rest = self.eat("...");
@@ -638,20 +672,26 @@ impl<'a> Js<'a> {
                 self.c.reset(m);
                 r
             };
+            let mut optional = false;
             let mut t = if labelled {
                 let label = self.name()?;
-                let optional = self.eat("?");
+                optional = self.eat("?");
                 self.expect(":")?;
                 let ty = self.fresh_ty()?;
                 node!(self, TSNamedTupleMember, is, { label: label, elementType: ty, optional: optional })
             } else {
                 let t = self.fresh_ty()?;
                 if self.eat("?") {
+                    optional = true;
                     node!(self, TSOptionalType, is, { typeAnnotation: t })
                 } else {
                     t
                 }
             };
+            any_optional |= optional;
+            if any_optional && !optional && !rest {
+                self.report(Span::new(es, self.c.prev_end), "A required element cannot follow an optional one");
+            }
             if rest {
                 t = node!(self, TSRestType, es, { typeAnnotation: t });
             }
@@ -798,6 +838,9 @@ impl<'a> Js<'a> {
         let (key, computed) = self.prop_key()?;
         let optional = self.eat("?");
         if self.at_any(&["(", "<"]) {
+            if readonly {
+                self.report(Span::new(s, self.c.prev_end), "Methods cannot be `readonly`");
+            }
             let (tp, params, ret) = self.signature()?;
             return Ok(node!(self, TSMethodSignature, s, {
                 key: key, computed: computed, optional: optional, kind: kind, typeParameters: Opt(tp), params: params, returnType: Opt(ret) }));
