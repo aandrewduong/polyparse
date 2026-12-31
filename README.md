@@ -57,7 +57,18 @@ polyparse --check src    # check a folder for syntax errors, using every process
 ## Benchmarks
 
 Each native parser ran alone on the same files as polyparse, on an AMD Ryzen 9 5900X with Windows 11. Times are
-scaled from the measured speed to 10 MB of source. Parse time is the best of several runs. When reading the chart:
+scaled from the measured speed to 10 MB of source. Parse time is the best of several runs.
+
+| Language | polyparse | Native parser | Parse time | CPU time | Peak memory |
+| --- | --- | --- | --- | --- | --- |
+| Python | 127 MB/s | CPython 3.15, 12 MB/s | 10.8× faster | 10.9× less | 18.1× less |
+| Rust | 138 MB/s | rustc 1.100, 29 MB/s | 4.8× faster | 6.3× less | 4.9× less |
+| Java | 187 MB/s | javac 27, 66 MB/s | 2.9× faster | 6.7× less | 11.3× less |
+| TypeScript | 387 MB/s | tsc 7.1, 162 MB/s | 2.4× faster | 8.5× less | 2.8× less |
+| Go | 140 MB/s | go/parser 1.27, 77 MB/s | 1.8× faster | 2.1× less | 1.8× less |
+| Ruby | 114 MB/s | Prism, Ruby 4.0, 71 MB/s | 1.6× faster | 1.7× less | 3.5× less |
+
+When reading these figures:
 
 - polyparse parses each file on one thread, as the library does. Only the command-line tool works on several files at
   once.
@@ -69,9 +80,9 @@ scaled from the measured speed to 10 MB of source. Parse time is the best of sev
 - TypeScript is measured on `lib.dom.d.ts` repeated, which is mostly comments, and the other languages on their own
   standard library.
 
-On 605 ordinary `.ts` files (10 MB, mostly from the `effect` and `zod` packages), single-threaded polyparse is 7.7× faster
-than tsc on one thread and 2.4× faster than tsc on all threads. tsc counts opening the files as parsing, and polyparse
-does not. With the same source in 8 files, where that matters little, the figures are 6.3× and 1.9×.
+On 501 ordinary `.ts` files (10 MB, mostly from the `effect` and `zod` packages), single-threaded polyparse is 7.6× faster
+than tsc on one thread and 2.5× faster than tsc on all threads. tsc counts opening the files as parsing, and polyparse
+does not. With the same source in 8 files, where that matters little, the figures are 6.4× and 2.1×.
 
 To run it yourself, see [AGENTS.md](AGENTS.md#benchmark).
 
