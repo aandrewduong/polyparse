@@ -132,3 +132,24 @@ fn large_values() {
     assert_eq!(args[5].list("elements").count(), 300_000);
     assert!(args[5].list("elements").all(|n| n.text() == "1"));
 }
+
+#[test]
+fn python_dotted_names() {
+    let ret = Source::from_str("import a . b.\\\n c, d.e\n", SourceType::new(Language::Python)).parse();
+    assert!(ret.diagnostics.is_empty());
+    let import = ret.program.root().list("body").next().unwrap();
+    let names: Vec<_> = import.list("names").map(|n| n.str("name").unwrap().to_owned()).collect();
+    assert_eq!(names, ["a.b.c", "d.e"]);
+}
+
+#[test]
+fn import_phases() {
+    let src = "import defer * as a from 'a'; import source b from 'b'; import c from 'c'; import.defer('d');";
+    let ret = Source::from_str(src, SourceType::new(Language::JavaScript)).parse();
+    assert!(ret.diagnostics.is_empty());
+    let body: Vec<_> = ret.program.root().list("body").collect();
+    assert_eq!(body[..3].iter().map(|n| n.str("phase")).collect::<Vec<_>>(), [Some("defer"), Some("source"), None]);
+    assert_eq!(body[3].child("expression").unwrap().str("phase"), Some("defer"));
+    assert_eq!(ret.module_record.imports.iter().map(|i| i.local.as_deref().unwrap()).collect::<Vec<_>>(), ["a", "b", "c"]);
+    assert_eq!(ret.module_record.dynamic_imports.len(), 1);
+}

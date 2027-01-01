@@ -83,7 +83,7 @@ pub(crate) fn parse(src: &str, stack: u32, buffers: crate::ast::Buffers) -> Core
     if src.starts_with('\u{feff}') {
         p.c.pos = 3;
     }
-    p.c.tok = p.lex();
+    p.advance();
     let body = p.program();
     p.c.prev_end = src.len() as u32;
     let root = node!(p, Program, 0, { body: body });
@@ -102,74 +102,89 @@ const OP_NAMES: &[&str] = &[
     "|", "^", "<", ">", "!", "~", "`",
 ];
 
+static KEYWORDS: Keywords = Keywords::new(&[
+    "alias",
+    "and",
+    "begin",
+    "BEGIN",
+    "break",
+    "case",
+    "class",
+    "def",
+    "defined?",
+    "do",
+    "else",
+    "elsif",
+    "end",
+    "END",
+    "ensure",
+    "false",
+    "for",
+    "if",
+    "in",
+    "module",
+    "next",
+    "nil",
+    "not",
+    "or",
+    "redo",
+    "rescue",
+    "retry",
+    "return",
+    "self",
+    "super",
+    "then",
+    "true",
+    "undef",
+    "unless",
+    "until",
+    "when",
+    "while",
+    "yield",
+    "__FILE__",
+    "__LINE__",
+    "__ENCODING__",
+]);
+
 fn is_keyword(t: &str) -> bool {
-    matches!(
-        t,
-        "alias"
-            | "and"
-            | "begin"
-            | "BEGIN"
-            | "break"
-            | "case"
-            | "class"
-            | "def"
-            | "defined?"
-            | "do"
-            | "else"
-            | "elsif"
-            | "end"
-            | "END"
-            | "ensure"
-            | "false"
-            | "for"
-            | "if"
-            | "in"
-            | "module"
-            | "next"
-            | "nil"
-            | "not"
-            | "or"
-            | "redo"
-            | "rescue"
-            | "retry"
-            | "return"
-            | "self"
-            | "super"
-            | "then"
-            | "true"
-            | "undef"
-            | "unless"
-            | "until"
-            | "when"
-            | "while"
-            | "yield"
-            | "__FILE__"
-            | "__LINE__"
-            | "__ENCODING__"
-    )
+    KEYWORDS.contains(t.as_bytes())
 }
 
 /// Keywords that end or continue an expression rather than starting one.
 fn is_continuation(t: &str) -> bool {
     matches!(
-        t,
-        "and" | "do" | "else" | "elsif" | "end" | "ensure" | "if" | "in" | "or" | "rescue" | "then" | "unless" | "until" | "when" | "while"
+        t.as_bytes(),
+        b"and"
+            | b"do"
+            | b"else"
+            | b"elsif"
+            | b"end"
+            | b"ensure"
+            | b"if"
+            | b"in"
+            | b"or"
+            | b"rescue"
+            | b"then"
+            | b"unless"
+            | b"until"
+            | b"when"
+            | b"while"
     )
 }
 
 fn binary_precedence(t: &str) -> Option<u8> {
-    Some(match t {
-        ".." | "..." => 2,
-        "||" => 3,
-        "&&" => 4,
-        "<=>" | "==" | "===" | "!=" | "=~" | "!~" => 6,
-        "<" | "<=" | ">" | ">=" => 7,
-        "|" | "^" => 8,
-        "&" => 9,
-        "<<" | ">>" => 10,
-        "+" | "-" => 11,
-        "*" | "/" | "%" => 12,
-        "**" => 14,
+    Some(match t.as_bytes() {
+        b".." | b"..." => 2,
+        b"||" => 3,
+        b"&&" => 4,
+        b"<=>" | b"==" | b"===" | b"!=" | b"=~" | b"!~" => 6,
+        b"<" | b"<=" | b">" | b">=" => 7,
+        b"|" | b"^" => 8,
+        b"&" => 9,
+        b"<<" | b">>" => 10,
+        b"+" | b"-" => 11,
+        b"*" | b"/" | b"%" => 12,
+        b"**" => 14,
         _ => return None,
     })
 }
@@ -216,8 +231,9 @@ impl<'a> Rb<'a> {
 
     // ---- lexer --------------------------------------------------------------------
 
+    #[inline(always)]
     fn token(&self, kind: Tk, s: usize, nl: bool) -> Token {
-        let keyword = kind == Tk::Word && is_keyword(&self.c.src[s..self.c.pos]);
+        let keyword = kind == Tk::Word && KEYWORDS.contains(&self.c.src.as_bytes()[s..self.c.pos]);
         Token { kind, start: s as u32, end: self.c.pos as u32, nl, keyword }
     }
 
@@ -226,12 +242,14 @@ impl<'a> Rb<'a> {
         self.token(Tk::Bad, s, nl)
     }
 
+    #[inline(always)]
     fn lex(&mut self) -> Token {
         let mut nl = false;
         loop {
-            let line_start = self.c.pos == 0 || self.c.src.as_bytes()[self.c.pos - 1] == b'\n';
+            let line_start = |p: &Self| p.c.pos == 0 || p.c.src.as_bytes()[p.c.pos - 1] == b'\n';
             match self.c.byte(0) {
-                b' ' | b'\t' | b'\r' | 0x0b | 0x0c => self.c.pos += 1,
+                b' ' | b'\t' => self.c.eat_spaces(),
+                b'\r' | 0x0b | 0x0c => self.c.pos += 1,
                 b'\n' => {
                     nl = true;
                     self.c.pos = if self.heredoc_end > self.c.pos { self.heredoc_end } else { self.c.pos + 1 };
@@ -243,7 +261,7 @@ impl<'a> Rb<'a> {
                     self.c.eat_line();
                     self.c.comment(s, false);
                 }
-                b'=' if line_start && self.c.rest().starts_with("=begin") => {
+                b'=' if line_start(self) && self.c.rest().starts_with("=begin") => {
                     let s = self.c.pos;
                     match self.c.rest().find("\n=end") {
                         Some(i) => self.c.pos += i + 5,
@@ -256,7 +274,7 @@ impl<'a> Rb<'a> {
                     self.c.comment(s, true);
                     nl = true;
                 }
-                b'_' if line_start && self.c.rest().starts_with("__END__") && matches!(self.c.byte(7), 0 | b'\n' | b'\r') => {
+                b'_' if line_start(self) && self.c.rest().starts_with("__END__") && matches!(self.c.byte(7), 0 | b'\n' | b'\r') => {
                     self.c.pos = self.c.src.len();
                 }
                 _ => break,
@@ -504,7 +522,7 @@ impl<'a> Rb<'a> {
         self.is(Tk::Eof)
             || self.at_any(&["}", ")", "]"])
             || (self.is(Tk::Word)
-                && matches!(self.text(), "end" | "else" | "elsif" | "when" | "in" | "rescue" | "ensure")
+                && matches!(self.bytes(), b"end" | b"else" | b"elsif" | b"when" | b"in" | b"rescue" | b"ensure")
                 && !self.at_label())
     }
 
@@ -552,28 +570,28 @@ impl<'a> Rb<'a> {
             p.statement_start = s;
             let mut n = p.expr_statement()?;
             while !p.c.tok.nl && p.is(Tk::Word) {
-                n = match p.text() {
-                    "if" => {
+                n = match p.bytes() {
+                    b"if" => {
                         p.bump();
                         let c = p.expr()?;
                         node!(p, If, s, { test: c, body: vec![n], modifier: true })
                     }
-                    "unless" => {
+                    b"unless" => {
                         p.bump();
                         let c = p.expr()?;
                         node!(p, Unless, s, { test: c, body: vec![n], modifier: true })
                     }
-                    "while" => {
+                    b"while" => {
                         p.bump();
                         let c = p.expr()?;
                         node!(p, While, s, { test: c, body: vec![n], modifier: true })
                     }
-                    "until" => {
+                    b"until" => {
                         p.bump();
                         let c = p.expr()?;
                         node!(p, Until, s, { test: c, body: vec![n], modifier: true })
                     }
-                    "rescue" => {
+                    b"rescue" => {
                         p.bump();
                         let c = p.expr_statement()?;
                         node!(p, RescueModifier, s, { expression: n, rescue: c })
@@ -871,9 +889,9 @@ impl<'a> Rb<'a> {
             if equality.contains(&t) && !self.c.tok.nl && self.at_any(&equality) {
                 return self.fail(format!("Parentheses are needed before {}", self.found()));
             }
-            left = match t {
-                "&&" => node!(self, And, s, { left: left, right: right }),
-                "||" => node!(self, Or, s, { left: left, right: right }),
+            left = match t.as_bytes() {
+                b"&&" => node!(self, And, s, { left: left, right: right }),
+                b"||" => node!(self, Or, s, { left: left, right: right }),
                 _ => node!(self, BinaryCall, s, { receiver: left, operator: op, argument: right }),
             };
         }
@@ -904,7 +922,7 @@ impl<'a> Rb<'a> {
             || (self.at("<<") && self.after().is_ascii_whitespace())
             || (self.is(Tk::Word)
                 && is_continuation(self.text())
-                && !matches!(self.text(), "if" | "unless" | "while" | "until")
+                && !matches!(self.bytes(), b"if" | b"unless" | b"while" | b"until")
                 && !self.at_label())
     }
 
@@ -983,7 +1001,10 @@ impl<'a> Rb<'a> {
             let v = self.assigned_value(multi, command, false)?;
             return Ok(node!(self, Assignment, s, { target: target, value: v }));
         }
-        if matches!(t, "+=" | "-=" | "*=" | "/=" | "%=" | "**=" | "&=" | "|=" | "^=" | "<<=" | ">>=" | "&&=" | "||=") {
+        if matches!(
+            t.as_bytes(),
+            b"+=" | b"-=" | b"*=" | b"/=" | b"%=" | b"**=" | b"&=" | b"|=" | b"^=" | b"<<=" | b">>=" | b"&&=" | b"||="
+        ) {
             let target = self.to_target(e)?;
             let op = self.bump();
             let v = self.assigned_value(false, command, false)?;
@@ -1009,17 +1030,17 @@ impl<'a> Rb<'a> {
         match self.c.tok.kind {
             Tk::Num | Tk::Str | Tk::Special => true,
             Tk::Word => self.at_label() && !self.in_ternary || !is_continuation(self.text()),
-            Tk::Punct => match self.text() {
-                "(" | "->" | "!" | "~" => true,
-                "[" => true,
-                "::" => tight,
-                ":" => tight && !self.in_ternary && next != b':',
-                "-" | "+" | "*" | "&" | "**" => tight && next != b'=',
-                "/" => tight && next != b'=',
-                "<<" => self.heredoc_tag().is_some(),
-                "%" | "%=" => self.percent_literal().is_some(),
-                "?" => self.char_literal().is_some(),
-                ".." | "..." => false,
+            Tk::Punct => match self.bytes() {
+                b"(" | b"->" | b"!" | b"~" => true,
+                b"[" => true,
+                b"::" => tight,
+                b":" => tight && !self.in_ternary && next != b':',
+                b"-" | b"+" | b"*" | b"&" | b"**" => tight && next != b'=',
+                b"/" => tight && next != b'=',
+                b"<<" => self.heredoc_tag().is_some(),
+                b"%" | b"%=" => self.percent_literal().is_some(),
+                b"?" => self.char_literal().is_some(),
+                b".." | b"..." => false,
                 _ => false,
             },
             _ => false,
@@ -1180,7 +1201,7 @@ impl<'a> Rb<'a> {
             || self.is(Tk::Eof)
             || (self.is(Tk::Word)
                 && is_continuation(self.text())
-                && !matches!(self.text(), "if" | "unless" | "while" | "until")
+                && !matches!(self.bytes(), b"if" | b"unless" | b"while" | b"until")
                 && !self.at_label());
         let value = if ends { None } else { Some(self.arg()?) };
         Ok(Some(node!(self, Pair, s, { key: key, value: value })))
@@ -1572,20 +1593,20 @@ impl<'a> Rb<'a> {
 
     fn punct_primary(&mut self) -> R<NodeId> {
         let s = self.start();
-        match self.text() {
-            "(" => {
+        match self.bytes() {
+            b"(" => {
                 self.bump();
                 let body = self.fresh(|p| Ok(p.statements()))?;
                 self.expect(")")?;
                 Ok(node!(self, Parentheses, s, { body: body }))
             }
-            "[" => {
+            b"[" => {
                 self.bump();
                 let v = self.fresh(|p| p.arg_list(Some("]"), false))?;
                 self.expect("]")?;
                 Ok(node!(self, Array, s, { elements: v }))
             }
-            "{" => {
+            b"{" => {
                 self.bump();
                 let v = self.fresh(|p| {
                     let mut v = p.c.ast.list();
@@ -1609,8 +1630,8 @@ impl<'a> Rb<'a> {
                 self.expect("}")?;
                 Ok(node!(self, Hash, s, { braces: true, elements: v }))
             }
-            "->" => self.lambda(),
-            "::" => {
+            b"->" => self.lambda(),
+            b"::" => {
                 self.bump();
                 if !self.is(Tk::Word) || !self.text().starts_with(char::is_uppercase) || self.text().ends_with(['?', '!']) {
                     return self.fail(format!("Expected a constant name but found {}", self.found()));
@@ -1618,21 +1639,21 @@ impl<'a> Rb<'a> {
                 let name = self.method_name(false)?;
                 Ok(node!(self, ConstantPath, s, { parent: None::<NodeId>, name: name }))
             }
-            ":" => self.symbol(),
-            "::=" => self.unexpected(),
-            "/" | "/=" => {
+            b":" => self.symbol(),
+            b"::=" => self.unexpected(),
+            b"/" | b"/=" => {
                 let start = s as usize + 1;
                 self.regex(s, start, b'/', b'/')
             }
-            "%" | "%=" => match self.percent_literal() {
+            b"%" | b"%=" => match self.percent_literal() {
                 Some((kind, open)) => self.percent(s, kind, open),
                 None => self.unexpected(),
             },
-            "<<" => match self.heredoc_tag() {
+            b"<<" => match self.heredoc_tag() {
                 Some(_) => self.heredoc(),
                 None => self.unexpected(),
             },
-            "?" => match self.char_literal() {
+            b"?" => match self.char_literal() {
                 Some(n) => {
                     let from = self.c.tok.end as usize;
                     let v = unescape(&self.c.src[from..from + n], Mode::Double, 0, false, 0, 0);
@@ -1643,7 +1664,7 @@ impl<'a> Rb<'a> {
                 }
                 None => self.unexpected(),
             },
-            ".." | "..." => self.binary(0),
+            b".." | b"..." => self.binary(0),
             _ => self.unexpected(),
         }
     }
@@ -1794,7 +1815,7 @@ impl<'a> Rb<'a> {
                 self.c.pos += 1;
                 if self.c.byte(0) == b'{' {
                     self.c.pos += 1;
-                    self.c.tok = self.lex();
+                    self.advance();
                     let body = self.nest(|p| p.fresh(|p| Ok(p.statements())))?;
                     if !self.at("}") {
                         return self.fail(format!("Expected `}}` but found {}", self.found()));
@@ -1802,7 +1823,7 @@ impl<'a> Rb<'a> {
                     self.c.prev_end = self.c.pos as u32;
                     parts.push(node!(self, Interpolation, s, { body: body }));
                 } else {
-                    self.c.tok = self.lex();
+                    self.advance();
                     let t = self.c.tok;
                     self.c.pos = t.end as usize;
                     self.c.prev_end = t.end;
@@ -1840,7 +1861,7 @@ impl<'a> Rb<'a> {
     /// Ends a literal whose body was scanned: refreshes the current token.
     fn resume(&mut self) {
         self.c.prev_end = self.c.pos as u32;
-        self.c.tok = self.lex();
+        self.advance();
     }
 
     fn body(&self, open: u8, close: u8, interpolate: bool) -> Body {
@@ -2085,7 +2106,7 @@ impl<'a> Rb<'a> {
         self.c.prev_end = after as u32;
         let n = if quote == b'`' { node!(self, ShellCommand, s, { parts: parts }) } else { self.string_node(s, parts) };
         self.c.ast.add(n, name!("heredoc"), Raw::Text(Span::new(start as u32, end as u32)));
-        self.c.tok = self.lex();
+        self.advance();
         Ok(n)
     }
 
@@ -2095,23 +2116,23 @@ impl<'a> Rb<'a> {
         let s = self.start();
         let word = self.text();
         let command = self.command_ok;
-        match word {
-            "nil" | "true" | "false" | "self" | "redo" | "retry" | "__FILE__" | "__LINE__" | "__ENCODING__" => {
+        match word.as_bytes() {
+            b"nil" | b"true" | b"false" | b"self" | b"redo" | b"retry" | b"__FILE__" | b"__LINE__" | b"__ENCODING__" => {
                 self.bump();
-                Ok(match word {
-                    "nil" => node!(self, Nil, s, {}),
-                    "true" => node!(self, True, s, {}),
-                    "false" => node!(self, False, s, {}),
-                    "self" => node!(self, SelfNode, s, {}),
-                    "redo" => node!(self, Redo, s, {}),
-                    "retry" => node!(self, Retry, s, {}),
-                    "__FILE__" => node!(self, SourceFile, s, {}),
-                    "__LINE__" => node!(self, SourceLine, s, {}),
+                Ok(match word.as_bytes() {
+                    b"nil" => node!(self, Nil, s, {}),
+                    b"true" => node!(self, True, s, {}),
+                    b"false" => node!(self, False, s, {}),
+                    b"self" => node!(self, SelfNode, s, {}),
+                    b"redo" => node!(self, Redo, s, {}),
+                    b"retry" => node!(self, Retry, s, {}),
+                    b"__FILE__" => node!(self, SourceFile, s, {}),
+                    b"__LINE__" => node!(self, SourceLine, s, {}),
                     _ => node!(self, SourceEncoding, s, {}),
                 })
             }
-            "if" | "unless" => self.fresh(Self::if_expr),
-            "while" | "until" => {
+            b"if" | b"unless" => self.fresh(Self::if_expr),
+            b"while" | b"until" => {
                 self.bump();
                 let test = self.loop_header(Self::expr)?;
                 let body = self.fresh(|p| Ok(p.statements()))?;
@@ -2122,7 +2143,7 @@ impl<'a> Rb<'a> {
                     node!(self, Until, s, { test: test, body: body })
                 })
             }
-            "for" => {
+            b"for" => {
                 self.bump();
                 let first = self.target_item()?;
                 let targets = self.targets_after(first, "in")?;
@@ -2135,8 +2156,8 @@ impl<'a> Rb<'a> {
                 self.expect("end")?;
                 Ok(node!(self, For, s, { targets: targets, collection: iter, body: body }))
             }
-            "case" => self.fresh(Self::case),
-            "begin" => {
+            b"case" => self.fresh(Self::case),
+            b"begin" => {
                 self.bump();
                 let (body, rescues, orelse, ensure) = self.fresh(Self::rescue_body)?;
                 if rescues.is_empty() && orelse.is_some() {
@@ -2145,9 +2166,9 @@ impl<'a> Rb<'a> {
                 self.expect("end")?;
                 Ok(node!(self, Begin, s, { body: body, rescues: Opt(rescues), else: Opt(orelse), ensure: Opt(ensure) }))
             }
-            "def" => self.def(),
-            "class" | "module" => self.class_or_module(),
-            "return" | "break" | "next" => {
+            b"def" => self.def(),
+            b"class" | b"module" => self.class_or_module(),
+            b"return" | b"break" | b"next" => {
                 self.bump();
                 if self.at_label() && !self.in_ternary {
                     return self.fail("A hash without braces cannot follow this keyword");
@@ -2162,13 +2183,13 @@ impl<'a> Rb<'a> {
                     self.command_end = self.c.prev_end;
                     v
                 };
-                Ok(match word {
-                    "return" => node!(self, Return, s, { arguments: args }),
-                    "break" => node!(self, Break, s, { arguments: args }),
+                Ok(match word.as_bytes() {
+                    b"return" => node!(self, Return, s, { arguments: args }),
+                    b"break" => node!(self, Break, s, { arguments: args }),
                     _ => node!(self, Next, s, { arguments: args }),
                 })
             }
-            "yield" => {
+            b"yield" => {
                 self.bump();
                 let args = if self.at("(") && !self.spaced() {
                     self.paren_args()?
@@ -2181,15 +2202,15 @@ impl<'a> Rb<'a> {
                 };
                 Ok(node!(self, Yield, s, { arguments: args }))
             }
-            "super" => {
+            b"super" => {
                 self.bump();
                 let (args, block) = self.call_rest(command)?;
                 Ok(node!(self, Super, s, { arguments: args, block: Opt(block) }))
             }
-            "alias" | "undef" | "BEGIN" if self.statement_start != s => {
+            b"alias" | b"undef" | b"BEGIN" if self.statement_start != s => {
                 self.fail(format!("{} can only be used as a statement", self.found()))
             }
-            "alias" => {
+            b"alias" => {
                 self.bump();
                 let new = self.alias_name()?;
                 let old = self.alias_name()?;
@@ -2199,7 +2220,7 @@ impl<'a> Rb<'a> {
                 }
                 Ok(node!(self, Alias, s, { name: new, original: old }))
             }
-            "undef" => {
+            b"undef" => {
                 self.bump();
                 let mut v = vec![self.alias_name()?];
                 while self.op(",") {
@@ -2208,7 +2229,7 @@ impl<'a> Rb<'a> {
                 }
                 Ok(node!(self, Undef, s, { names: v }))
             }
-            "BEGIN" | "END" => {
+            b"BEGIN" | b"END" => {
                 if word == "BEGIN" && self.scopes.len() > 1 {
                     return self.fail("`BEGIN` is only allowed at the top level");
                 }
@@ -2222,7 +2243,7 @@ impl<'a> Rb<'a> {
                     node!(self, PostExecution, s, { body: body })
                 })
             }
-            "defined?" => {
+            b"defined?" => {
                 self.bump();
                 if !self.at("(") {
                     let e = self.unary()?;
@@ -2233,7 +2254,7 @@ impl<'a> Rb<'a> {
                 self.expect(")")?;
                 Ok(node!(self, Defined, s, { expression: e }))
             }
-            "not" if self.after() == b'(' => self.not_expr(),
+            b"not" if self.after() == b'(' => self.not_expr(),
             _ => self.unexpected(),
         }
     }
@@ -2399,7 +2420,7 @@ impl<'a> Rb<'a> {
         } else if matches!(self.c.tok.kind, Tk::Word | Tk::Special) && matches!(self.peek(), (n, t) if n == "." || (n == "::" && !t.nl)) {
             let rs = self.start();
             let text = self.text();
-            if self.c.tok.keyword && !matches!(text, "self" | "nil" | "true" | "false") {
+            if self.c.tok.keyword && !matches!(text.as_bytes(), b"self" | b"nil" | b"true" | b"false") {
                 return self.fail(format!("Methods cannot be defined on {}", self.found()));
             }
             let t = self.bump();
@@ -2699,24 +2720,24 @@ impl<'a> Rb<'a> {
 
     fn pattern_primary(&mut self) -> R<NodeId> {
         let s = self.start();
-        match self.text() {
-            "[" => {
+        match self.bytes() {
+            b"[" => {
                 self.bump();
                 let v = self.fresh(|p| p.pattern_list("]"))?;
                 return Ok(node!(self, ArrayPattern, s, { constant: None::<NodeId>, elements: v }));
             }
-            "{" => {
+            b"{" => {
                 self.bump();
                 let v = self.fresh(|p| p.hash_pattern_items("}"))?;
                 return Ok(node!(self, HashPattern, s, { constant: None::<NodeId>, elements: v }));
             }
-            "(" => {
+            b"(" => {
                 self.bump();
                 let e = self.fresh(Self::pattern)?;
                 self.expect(")")?;
                 return Ok(node!(self, Parentheses, s, { body: vec![e] }));
             }
-            "^" => {
+            b"^" => {
                 self.bump();
                 let e = if self.eat("(") {
                     let e = self.fresh(Self::expr)?;

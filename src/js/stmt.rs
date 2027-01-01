@@ -5,7 +5,7 @@ use crate::kind::Kind as K;
 
 impl<'a> Js<'a> {
     pub(super) fn program(&mut self) {
-        self.c.tok = self.lex();
+        self.advance();
         self.prologue = true;
         let body = self.statements(true);
         self.c.prev_end = self.c.src.len() as u32;
@@ -122,24 +122,24 @@ impl<'a> Js<'a> {
                 if self.c.tok.nl && self.is(Tk::Word) {
                     let t = self.text();
                     if matches!(
-                        t,
-                        "const"
-                            | "let"
-                            | "var"
-                            | "function"
-                            | "class"
-                            | "if"
-                            | "for"
-                            | "while"
-                            | "return"
-                            | "import"
-                            | "export"
-                            | "try"
-                            | "switch"
-                            | "throw"
-                            | "interface"
-                            | "type"
-                            | "async"
+                        t.as_bytes(),
+                        b"const"
+                            | b"let"
+                            | b"var"
+                            | b"function"
+                            | b"class"
+                            | b"if"
+                            | b"for"
+                            | b"while"
+                            | b"return"
+                            | b"import"
+                            | b"export"
+                            | b"try"
+                            | b"switch"
+                            | b"throw"
+                            | b"interface"
+                            | b"type"
+                            | b"async"
                     ) {
                         return;
                     }
@@ -240,15 +240,15 @@ impl<'a> Js<'a> {
             }
         }
         if self.is(Tk::Word) {
-            match self.text() {
-                "var" | "const" => {
+            match self.bytes() {
+                b"var" | b"const" => {
                     if self.ts && self.at("const") && self.peek().0 == "enum" {
                         self.bump();
                         return self.ts_enum(s, true, false);
                     }
                     return self.var_statement(s, false);
                 }
-                "let" | "using" => {
+                b"let" | b"using" => {
                     let is_let = self.at("let");
                     let (n, t) = self.peek();
                     if (is_let && matches!(n, "[" | "{"))
@@ -259,11 +259,12 @@ impl<'a> Js<'a> {
                         return self.var_statement(s, false);
                     }
                 }
-                "await" if self.in_async && self.peek().0 == "using" => {
+                b"await" if self.in_async && self.peek().0 == "using" => {
                     let m = self.c.mark();
-                    self.bump();
+                    let start = self.bump();
                     let (_, t) = self.peek();
                     if matches!(t.kind, Tk::Word) && !t.nl {
+                        self.check_suspend(Span::new(start.start, start.end));
                         self.bump();
                         let list = self.declarators()?;
                         self.initialised("using", &list);
@@ -272,16 +273,16 @@ impl<'a> Js<'a> {
                     }
                     self.c.reset(m);
                 }
-                "function" => return self.function(s, false, true, false),
-                "async" => {
+                b"function" => return self.function(s, false, true, false),
+                b"async" => {
                     let (n, t) = self.peek();
                     if n == "function" && !t.nl {
                         self.bump();
                         return self.function(s, true, true, false);
                     }
                 }
-                "class" => return self.named_class(s, Vec::new(), false, false),
-                "if" => {
+                b"class" => return self.named_class(s, Vec::new(), false, false),
+                b"if" => {
                     self.bump();
                     let test = self.paren_expr()?;
                     let cons = self.body(Parent::If)?;
@@ -292,14 +293,14 @@ impl<'a> Js<'a> {
                     let alt = if self.eat("else") { Some(self.body(Parent::If)?) } else { None };
                     return Ok(node!(self, IfStatement, s, { test: test, consequent: cons, alternate: alt }));
                 }
-                "for" => return self.for_statement(),
-                "while" => {
+                b"for" => return self.for_statement(),
+                b"while" => {
                     self.bump();
                     let test = self.paren_expr()?;
                     let body = self.loop_body(s)?;
                     return Ok(node!(self, WhileStatement, s, { test: test, body: body }));
                 }
-                "do" => {
+                b"do" => {
                     self.bump();
                     let body = self.loop_body(s)?;
                     self.expect("while")?;
@@ -307,7 +308,7 @@ impl<'a> Js<'a> {
                     self.eat(";");
                     return Ok(node!(self, DoWhileStatement, s, { body: body, test: test }));
                 }
-                "return" => {
+                b"return" => {
                     let t = self.bump();
                     // Node wraps scripts in a function.
                     if !self.scope.returns && (self.module || self.ts || self.scope.no_arguments) {
@@ -317,7 +318,7 @@ impl<'a> Js<'a> {
                     self.semi()?;
                     return Ok(node!(self, ReturnStatement, s, { argument: arg }));
                 }
-                "break" | "continue" => {
+                b"break" | b"continue" => {
                     let brk = self.at("break");
                     self.bump();
                     let label = if self.ends_statement() { None } else { Some(self.ident()?) };
@@ -329,7 +330,7 @@ impl<'a> Js<'a> {
                         node!(self, ContinueStatement, s, { label: label })
                     });
                 }
-                "throw" => {
+                b"throw" => {
                     self.bump();
                     if self.c.tok.nl {
                         return self.fail("A line break is not allowed after `throw`");
@@ -338,9 +339,9 @@ impl<'a> Js<'a> {
                     self.semi()?;
                     return Ok(node!(self, ThrowStatement, s, { argument: arg }));
                 }
-                "try" => return self.try_statement(),
-                "switch" => return self.switch_statement(),
-                "with" => {
+                b"try" => return self.try_statement(),
+                b"switch" => return self.switch_statement(),
+                b"with" => {
                     let t = self.bump();
                     if self.scope.strict {
                         self.report(Span::new(t.start, t.end), "`with` cannot be used in strict mode");
@@ -349,13 +350,13 @@ impl<'a> Js<'a> {
                     let body = self.body(Parent::With)?;
                     return Ok(node!(self, WithStatement, s, { object: object, body: body }));
                 }
-                "debugger" => {
+                b"debugger" => {
                     self.bump();
                     self.semi()?;
                     return Ok(node!(self, DebuggerStatement, s, {}));
                 }
-                "import" if !matches!(self.peek().0, "(" | ".") => return self.import(),
-                "export" => return self.export(s, Vec::new()),
+                b"import" if !matches!(self.peek().0, "(" | ".") => return self.import(),
+                b"export" => return self.export(s, Vec::new()),
                 _ if self.ts => {
                     if let Some(d) = self.ts_declaration(s, false)? {
                         return Ok(d);
@@ -419,6 +420,11 @@ impl<'a> Js<'a> {
         Ok(())
     }
 
+    pub(super) fn is_using(&self, n: NodeId) -> bool {
+        self.c.ast.kind(n) == K::VariableDeclaration
+            && matches!(self.c.ast.raw(n, name!("kind")), Some(Raw::Static("using" | "await using")))
+    }
+
     /// `const` and destructuring need a value.
     fn initialised(&mut self, kind: &str, list: &[NodeId]) {
         for &d in list {
@@ -456,6 +462,11 @@ impl<'a> Js<'a> {
         }
     }
 
+    /// Whether the `of` after the current `let` is the name of a variable.
+    fn declares_of(&mut self) -> bool {
+        matches!(self.after_next().0, "of" | "in" | "=" | ";" | "," | ":")
+    }
+
     fn for_statement(&mut self) -> R<NodeId> {
         let s = self.start();
         self.bump();
@@ -464,15 +475,32 @@ impl<'a> Js<'a> {
         let is = self.start();
         let cover = self.cover.len();
         let mut init = None;
-        let next = self.peek();
-        let is_decl = self.at_any(&["var", "const"])
+        let mut next = self.peek();
+        let awaits = self.in_async && self.at("await") && next.0 == "using" && {
+            let m = self.c.mark();
+            self.bump();
+            let (n, t) = self.peek();
+            let r =
+                matches!(t.kind, Tk::Word | Tk::Special) && !t.nl && !matches!(n, "in" | "instanceof") && (n != "of" || self.declares_of());
+            self.c.reset(m);
+            r
+        };
+        if awaits {
+            let t = self.bump();
+            self.check_suspend(Span::new(t.start, t.end));
+            next = self.peek();
+        }
+        let is_decl = awaits
+            || self.at_any(&["var", "const"])
             || (self.at("let")
-                && (matches!(next.0, "[" | "{") || (matches!(next.1.kind, Tk::Word | Tk::Special) && !matches!(next.0, "in" | "of"))))
+                && (matches!(next.0, "[" | "{")
+                    || (matches!(next.1.kind, Tk::Word | Tk::Special)
+                        && (!matches!(next.0, "in" | "of") || (next.0 == "of" && self.declares_of())))))
             || (self.at("using") && next.1.kind == Tk::Word && !matches!(next.0, "of" | "in"));
         if !self.at(";") {
             let saved = std::mem::replace(&mut self.no_in, true);
             let r = if is_decl {
-                let kind = Self::static_text(self.text());
+                let kind = if awaits { "await using" } else { Self::static_text(self.text()) };
                 self.bump();
                 if kind != "var" {
                     self.not_let()?;
@@ -502,7 +530,7 @@ impl<'a> Js<'a> {
                     self.to_pattern(left)?;
                 } else {
                     let list = self.c.ast.raw_list(left, name!("declarations"));
-                    if !of && matches!(self.c.ast.raw(left, name!("kind")), Some(Raw::Static("using"))) {
+                    if !of && matches!(self.c.ast.raw(left, name!("kind")), Some(Raw::Static("using" | "await using"))) {
                         let span = self.c.ast.span(left);
                         self.report(span, "A `for`-`in` loop cannot declare a `using` variable");
                     }
@@ -533,7 +561,7 @@ impl<'a> Js<'a> {
         }
         if let (true, Some(d)) = (is_decl, init) {
             let list = self.c.ast.raw_list(d, name!("declarations"));
-            let constant = matches!(self.c.ast.raw(d, name!("kind")), Some(Raw::Static("const" | "using")));
+            let constant = matches!(self.c.ast.raw(d, name!("kind")), Some(Raw::Static("const" | "using" | "await using")));
             self.initialised(if constant { "const" } else { "" }, &list);
         }
         self.expect(";")?;
@@ -624,7 +652,12 @@ impl<'a> Js<'a> {
             self.expect(":")?;
             let mut body = self.c.ast.list();
             while !self.at_any(&["case", "default", "}"]) {
-                body.push(self.statement()?);
+                let n = self.statement()?;
+                if self.is_using(n) {
+                    let span = self.c.ast.span(n);
+                    self.report(span, "A `using` declaration needs a block here");
+                }
+                body.push(n);
             }
             cases.push(node!(self, SwitchCase, cs, { test: test, consequent: body }));
         }
@@ -1077,8 +1110,8 @@ impl<'a> Js<'a> {
         let (mut access, mut seen) = (None, 0);
         while self.is(Tk::Word) {
             let t = self.text();
-            match t {
-                "static" => {
+            match t.as_bytes() {
+                b"static" => {
                     if !is_static && self.peek().0 == "{" {
                         self.bump();
                         self.bump();
@@ -1095,21 +1128,21 @@ impl<'a> Js<'a> {
                     }
                     is_static = true;
                 }
-                "accessor" if self.is_modifier(true) => accessor = true,
-                "public" | "private" | "protected" if self.ts && self.is_modifier(true) => access = Some(Self::static_text(t)),
-                "abstract" if self.ts && self.is_modifier(true) => is_abstract = true,
-                "readonly" if self.ts && self.is_modifier(true) => readonly = true,
-                "override" if self.ts && self.is_modifier(true) => over = true,
-                "declare" if self.ts && self.is_modifier(true) => declare = true,
+                b"accessor" if self.is_modifier(true) => accessor = true,
+                b"public" | b"private" | b"protected" if self.ts && self.is_modifier(true) => access = Some(Self::static_text(t)),
+                b"abstract" if self.ts && self.is_modifier(true) => is_abstract = true,
+                b"readonly" if self.ts && self.is_modifier(true) => readonly = true,
+                b"override" if self.ts && self.is_modifier(true) => over = true,
+                b"declare" if self.ts && self.is_modifier(true) => declare = true,
                 _ => break,
             }
-            let new = match t {
-                "static" => modifier::STATIC,
-                "accessor" => modifier::ACCESSOR,
-                "abstract" => modifier::ABSTRACT,
-                "readonly" => modifier::READONLY,
-                "override" => modifier::OVERRIDE,
-                "declare" => modifier::DECLARE,
+            let new = match t.as_bytes() {
+                b"static" => modifier::STATIC,
+                b"accessor" => modifier::ACCESSOR,
+                b"abstract" => modifier::ABSTRACT,
+                b"readonly" => modifier::READONLY,
+                b"override" => modifier::OVERRIDE,
+                b"declare" => modifier::DECLARE,
                 _ => modifier::ACCESS,
             };
             self.check_modifier(&mut seen, new);
@@ -1141,9 +1174,9 @@ impl<'a> Js<'a> {
             kind = if self.at("get") { "get" } else { "set" };
             self.bump();
         }
-        let ctor = !is_static && matches!(self.text(), "constructor" | "\"constructor\"" | "'constructor'");
+        let ctor = !is_static && matches!(self.bytes(), b"constructor" | b"\"constructor\"" | b"'constructor'");
         let reserved = self.at("#constructor") || (self.is(Tk::Special) && self.text() == "#constructor");
-        if reserved || (is_static && matches!(self.text(), "prototype" | "\"prototype\"" | "'prototype'")) {
+        if reserved || (is_static && matches!(self.bytes(), b"prototype" | b"\"prototype\"" | b"'prototype'")) {
             return self.fail(format!("A class member cannot be named {}", self.found()));
         }
         if ctor && (is_async || is_gen || kind != "method") {
@@ -1317,6 +1350,7 @@ impl<'a> Js<'a> {
                 kind = "type";
             }
         }
+        let phase = if kind == "value" { self.import_phase() } else { None };
         let mut specs = self.c.ast.list();
         if self.is_ident() {
             let is = self.start();
@@ -1327,7 +1361,7 @@ impl<'a> Js<'a> {
             }
             self.check_import(local);
             specs.push(node!(self, ImportDefaultSpecifier, is, { local: local }));
-            if !self.at("from") {
+            if !self.at("from") && phase.is_none() {
                 self.expect(",")?;
                 if !self.at_any(&["{", "*"]) {
                     return self.fail(format!("Expected `{{` or `*` but found {}", self.found()));
@@ -1372,7 +1406,35 @@ impl<'a> Js<'a> {
         let attributes = self.attributes()?;
         self.semi()?;
         Ok(node!(self, ImportDeclaration, s, {
-            importKind: Opt(self.ts.then_some(kind)), specifiers: specs, source: source, attributes: attributes }))
+            importKind: Opt(self.ts.then_some(kind)), phase: Opt(phase), specifiers: specs, source: source, attributes: attributes }))
+    }
+
+    /// Consumes the `defer` of `import defer * as a` or the `source` of `import source a`. Both can also be plain names.
+    fn import_phase(&mut self) -> Option<&'static str> {
+        if !self.at_any(&["defer", "source"]) {
+            return None;
+        }
+        let (next, t) = self.peek();
+        let phase = if self.at("defer") {
+            (next == "*").then_some("defer")
+        } else {
+            // `import source from from "a"` has the phase, `import source from "a"` does not.
+            let name = matches!(t.kind, Tk::Word | Tk::Special) && (next != "from" || self.after_next().0 == "from");
+            name.then_some("source")
+        };
+        if phase.is_some() {
+            self.bump();
+        }
+        phase
+    }
+
+    /// The second token after the current one.
+    fn after_next(&mut self) -> (&'a str, Token) {
+        let m = self.c.mark();
+        self.bump();
+        let r = self.peek();
+        self.c.reset(m);
+        r
     }
 
     pub(super) fn import_equals(&mut self, s: u32, id: NodeId, kind: &'static str) -> R<NodeId> {
@@ -1499,13 +1561,13 @@ impl<'a> Js<'a> {
                 exportKind: kind, declaration: None::<NodeId>, specifiers: specs, source: source, attributes: attributes }));
         }
         let ds = self.start();
-        let d = match self.text() {
-            "class" => self.named_class(ds, decorators, false, false)?,
-            "abstract" if self.ts && !decorators.is_empty() => {
+        let d = match self.bytes() {
+            b"class" => self.named_class(ds, decorators, false, false)?,
+            b"abstract" if self.ts && !decorators.is_empty() => {
                 self.bump();
                 self.named_class(ds, decorators, true, false)?
             }
-            "@" => {
+            b"@" => {
                 let d = self.decorators()?;
                 let is_abstract = self.ts && self.eat("abstract");
                 self.named_class(ds, d, is_abstract, false)?
@@ -1524,6 +1586,10 @@ impl<'a> Js<'a> {
                 | K::TSModuleDeclaration
         ) {
             return Err(Box::new(Diagnostic { message: "Expected a declaration to export".into(), span: self.c.ast.span(d) }));
+        }
+        if self.is_using(d) {
+            let span = self.c.ast.span(d);
+            self.report(span, "`using` variables cannot be exported");
         }
         Ok(node!(self, ExportNamedDeclaration, s, {
             exportKind: kind, declaration: d, specifiers: Vec::<NodeId>::new(), source: None::<NodeId>, attributes: Vec::<NodeId>::new() }))

@@ -82,6 +82,10 @@ of `examples/dump.rs` from before and after: it should be identical, for broken 
 
 - Compare tokens with literals through `at`, which compiles to a length check and an integer comparison. Reserved words
   are recognised once, when lexed: use `c.tok.keyword`.
+- To tell many tokens apart, match on `self.bytes()` with byte strings, which compiles to a decision tree. Matching on
+  `self.text()` compares it with one string after another.
+- Tokens are lexed straight into `c.tok` by `advance`, field by field. Copying a token just after writing it in parts
+  stalls the processor, and was the slowest line in every language.
 - Start a list of nodes with `c.ast.list()`, which reuses memory, unless it is usually empty and then dropped.
 - Most properties fit in one word, as small numbers and distances rather than full offsets. `set`, `add` and `set_span` may
   write a node's properties again elsewhere, so do not use them on nodes older than a `mark` that may be `reset`.

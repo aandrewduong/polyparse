@@ -8,7 +8,7 @@ impl<'a> Js<'a> {
     /// A TypeScript-only declaration, if the current word starts one.
     pub(super) fn ts_declaration(&mut self, s: u32, declare: bool) -> R<Option<NodeId>> {
         let t = self.text();
-        if !matches!(t, "interface" | "type" | "enum" | "declare" | "namespace" | "module" | "abstract" | "global") {
+        if !matches!(t.as_bytes(), b"interface" | b"type" | b"enum" | b"declare" | b"namespace" | b"module" | b"abstract" | b"global") {
             return Ok(None);
         }
         if t == "enum" {
@@ -17,17 +17,17 @@ impl<'a> Js<'a> {
         let (n, nt) = self.peek();
         let word = matches!(nt.kind, Tk::Word | Tk::Special);
         let ok = !nt.nl
-            && match t {
-                "module" => word || nt.kind == Tk::Str,
-                "global" => n == "{",
-                "type" | "namespace" | "interface" => word,
+            && match t.as_bytes() {
+                b"module" => word || nt.kind == Tk::Str,
+                b"global" => n == "{",
+                b"type" | b"namespace" | b"interface" => word,
                 _ => word,
             };
         if !ok {
             return Ok(None);
         }
-        Ok(Some(match t {
-            "interface" => {
+        Ok(Some(match t.as_bytes() {
+            b"interface" => {
                 self.bump();
                 let id = self.ident()?;
                 let tp = self.type_param_list(true)?;
@@ -38,7 +38,7 @@ impl<'a> Js<'a> {
                 node!(self, TSInterfaceDeclaration, s, {
                     declare: Opt(declare), id: id, typeParameters: Opt(tp), extends: ext, body: body })
             }
-            "type" => {
+            b"type" => {
                 self.bump();
                 let id = self.ident()?;
                 let tp = self.type_param_list(true)?;
@@ -48,14 +48,14 @@ impl<'a> Js<'a> {
                 node!(self, TSTypeAliasDeclaration, s, {
                     declare: Opt(declare), id: id, typeParameters: Opt(tp), typeAnnotation: ty })
             }
-            "abstract" => {
+            b"abstract" => {
                 if n != "class" {
                     return Ok(None);
                 }
                 self.bump();
                 self.named_class(s, Vec::new(), true, declare)?
             }
-            "declare" => {
+            b"declare" => {
                 if !matches!(
                     n,
                     "var"
@@ -71,7 +71,6 @@ impl<'a> Js<'a> {
                         | "global"
                         | "abstract"
                         | "async"
-                        | "using"
                 ) {
                     return Ok(None);
                 }
@@ -83,7 +82,7 @@ impl<'a> Js<'a> {
                         self.bump();
                         self.ts_enum(s, true, true)?
                     }
-                    "var" | "let" | "const" | "using" => self.var_statement(s, true)?,
+                    "var" | "let" | "const" => self.var_statement(s, true)?,
                     "function" => {
                         let f = self.function(s, false, true, false)?;
                         self.c.ast.add(f, name!("declare"), Raw::Bool(true));
@@ -99,9 +98,9 @@ impl<'a> Js<'a> {
                 declaration
             }
             _ => {
-                let kind = match t {
-                    "module" => "module",
-                    "global" => "global",
+                let kind = match t.as_bytes() {
+                    b"module" => "module",
+                    b"global" => "global",
                     _ => "namespace",
                 };
                 if t != "global" {
@@ -529,8 +528,8 @@ impl<'a> Js<'a> {
                 }
                 Ok(node!(self, TSTemplateLiteralType, s, { quasis: quasis, types: types }))
             }
-            Tk::Punct => match self.text() {
-                "-" => {
+            Tk::Punct => match self.bytes() {
+                b"-" => {
                     self.bump();
                     if !self.is(Tk::Num) {
                         return self.unexpected();
@@ -539,14 +538,14 @@ impl<'a> Js<'a> {
                     let u = node!(self, UnaryExpression, s, { operator: "-", prefix: true, argument: n });
                     Ok(node!(self, TSLiteralType, s, { literal: u }))
                 }
-                "(" => {
+                b"(" => {
                     self.bump();
                     let t = self.fresh_ty()?;
                     self.expect(")")?;
                     Ok(t)
                 }
-                "[" => self.tuple(),
-                "{" => {
+                b"[" => self.tuple(),
+                b"{" => {
                     let not_mapped = &mut self.not_arrow;
                     if !not_mapped.contains(&s) {
                         if let Some(m) = self.attempt(|p| p.mapped_head()) {
@@ -811,7 +810,7 @@ impl<'a> Js<'a> {
             let (tp, params, ret) = self.signature()?;
             return Ok(node!(self, TSConstructSignatureDeclaration, s, { typeParameters: Opt(tp), params: params, returnType: Opt(ret) }));
         }
-        let ends = |t: &str| matches!(t, "(" | "<" | ":" | "?" | "," | ";" | "}");
+        let ends = |t: &str| matches!(t.as_bytes(), b"(" | b"<" | b":" | b"?" | b"," | b";" | b"}");
         let readonly = self.at("readonly")
             && !{
                 let (n, t) = self.peek();
